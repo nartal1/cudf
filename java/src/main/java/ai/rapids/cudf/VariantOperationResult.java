@@ -33,6 +33,13 @@ public final class VariantOperationResult implements AutoCloseable {
     columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
   }
 
+  VariantOperationResult(ColumnVector value, ColumnVector status) {
+    if (value == null || status == null) {
+      throw new IllegalArgumentException("a Variant operation result must contain two columns");
+    }
+    columns = new ColumnVector[] {value, status};
+  }
+
   /**
    * Return the operation value column.
    *
