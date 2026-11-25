@@ -24,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -1365,30 +1366,58 @@ void expect_path_statuses(std::span<std::string_view const> paths,
   }
 }
 
+// Runs `check` with the walk's group size chosen by libcudf, then forced to each size the walk has
+// (LIBCUDF_VARIANT_LOCATE_GROUP_SIZE), since the choice depends on the paths and the row sizes and
+// every size must give the same results
+template <typename Check>
+void for_each_walk_group_size(Check&& check)
+{
+  constexpr auto env_name = "LIBCUDF_VARIANT_LOCATE_GROUP_SIZE";
+  for (auto const size : {0, 1, 2, 4, 8}) {
+    SCOPED_TRACE(size == 0 ? std::string{"walk group size: chosen"}
+                           : std::format("walk group size: {}", size));
+    if (size == 0) {
+      unsetenv(env_name);
+    } else {
+      setenv(env_name, std::to_string(size).c_str(), 1);
+    }
+    check();
+  }
+  unsetenv(env_name);
+}
+
 // The batched APIs must agree with the single-path API applied to each path in turn, which is what
 // most of the tests below check: the single-path behavior is the specification. Both the values and
 // the per-row statuses are compared, since the batched walk derives a status for a whole subtree
-// from its prefix rather than resolving each path on its own
+// from its prefix rather than resolving each path on its own. The batched walk runs with every
+// group size
 void expect_matches_looped_get(cudf::column_view const& variant,
                                std::vector<std::string> const& paths)
 {
   auto const stream = cudf::test::get_default_stream();
   std::vector<std::string_view> const path_views(paths.begin(), paths.end());
 
-  status_buffers status{paths.size(), variant.size()};
-  auto const got =
-    cudf::io::parquet::experimental::get_variant_fields(variant, path_views, status.views, stream);
-  ASSERT_EQ(got->num_columns(), static_cast<cudf::size_type>(paths.size()));
-
-  for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
-    SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
-    auto const expected_status = make_status_buffer(variant.size());
-    auto const expected        = cudf::io::parquet::experimental::get_variant_field(
-      variant, paths[path_idx], expected_status->mutable_view(), stream);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(static_cast<cudf::size_type>(path_idx)),
-                                   *expected);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*status.columns[path_idx], *expected_status);
+  std::vector<std::unique_ptr<cudf::column>> expected_statuses;
+  std::vector<std::unique_ptr<cudf::column>> expected;
+  for (auto const& path : paths) {
+    expected_statuses.push_back(make_status_buffer(variant.size()));
+    expected.push_back(cudf::io::parquet::experimental::get_variant_field(
+      variant, path, expected_statuses.back()->mutable_view(), stream));
   }
+
+  for_each_walk_group_size([&] {
+    status_buffers status{paths.size(), variant.size()};
+    auto const got = cudf::io::parquet::experimental::get_variant_fields(
+      variant, path_views, status.views, stream);
+    ASSERT_EQ(got->num_columns(), static_cast<cudf::size_type>(paths.size()));
+
+    for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
+      SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(static_cast<cudf::size_type>(path_idx)),
+                                     *expected[path_idx]);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*status.columns[path_idx], *expected_statuses[path_idx]);
+    }
+  });
 }
 
 }  // namespace
@@ -1513,35 +1542,37 @@ void expect_large_mixed_input(std::vector<std::string> const& chain)
     return std::nullopt;
   };
   std::vector<std::string_view> const path_views(paths.begin(), paths.end());
-  status_buffers status{paths.size(), num_rows};
-  auto const got =
-    cudf::io::parquet::experimental::get_variant_fields(col, path_views, status.views, stream);
+  for_each_walk_group_size([&] {
+    status_buffers status{paths.size(), num_rows};
+    auto const got =
+      cudf::io::parquet::experimental::get_variant_fields(col, path_views, status.views, stream);
 
-  for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
-    SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
-    std::vector<int32_t> values(num_rows);
-    std::vector<bool> valid(num_rows);
-    std::vector<uint8_t> statuses(num_rows);
-    for (cudf::size_type row = 0; row < num_rows; ++row) {
-      auto const kind  = kind_of(row);
-      auto const value = expected_value(path_idx, kind, row);
-      values[row]      = value.value_or(0);
-      valid[row]       = value.has_value();
-      switch (kind) {
-        case row_kind::NULL_ROW: statuses[row] = ST_ROW_NULL; break;
-        case row_kind::EMPTY_ROW: statuses[row] = ST_MALFORMED; break;
-        default: statuses[row] = value.has_value() ? ST_SUCCESS : ST_MISSING;
+    for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
+      SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
+      std::vector<int32_t> values(num_rows);
+      std::vector<bool> valid(num_rows);
+      std::vector<uint8_t> statuses(num_rows);
+      for (cudf::size_type row = 0; row < num_rows; ++row) {
+        auto const kind  = kind_of(row);
+        auto const value = expected_value(path_idx, kind, row);
+        values[row]      = value.value_or(0);
+        valid[row]       = value.has_value();
+        switch (kind) {
+          case row_kind::NULL_ROW: statuses[row] = ST_ROW_NULL; break;
+          case row_kind::EMPTY_ROW: statuses[row] = ST_MALFORMED; break;
+          default: statuses[row] = value.has_value() ? ST_SUCCESS : ST_MISSING;
+        }
       }
+      auto const got_column = got->get_column(static_cast<cudf::size_type>(path_idx)).view();
+      EXPECT_EQ(got_column.null_count(), std::count(valid.begin(), valid.end(), false));
+      auto const casted = cudf::io::parquet::experimental::cast_variant(
+        got_column, cudf::data_type{cudf::type_id::INT32}, std::nullopt, stream);
+      cudf::test::fixed_width_column_wrapper<int32_t> const expected(
+        values.begin(), values.end(), valid.begin());
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*casted, expected);
+      expect_status_values(*status.columns[path_idx], statuses);
     }
-    auto const got_column = got->get_column(static_cast<cudf::size_type>(path_idx)).view();
-    EXPECT_EQ(got_column.null_count(), std::count(valid.begin(), valid.end(), false));
-    auto const casted = cudf::io::parquet::experimental::cast_variant(
-      got_column, cudf::data_type{cudf::type_id::INT32}, std::nullopt, stream);
-    cudf::test::fixed_width_column_wrapper<int32_t> const expected(
-      values.begin(), values.end(), valid.begin());
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*casted, expected);
-    expect_status_values(*status.columns[path_idx], statuses);
-  }
+  });
 }
 
 }  // namespace
@@ -4501,48 +4532,50 @@ void expect_lookup(std::vector<variant_row> const& rows,
   auto const col = wrap_multi_row_variant(metas, values);
   std::vector<std::string_view> const views(paths.begin(), paths.end());
 
-  // get_variant_fields: raw bytes and walk statuses
-  status_buffers status{paths.size(), static_cast<cudf::size_type>(rows.size())};
-  auto const raw = expns::get_variant_fields(col, views, status.views, stream);
+  for_each_walk_group_size([&] {
+    // get_variant_fields: raw bytes and walk statuses
+    status_buffers status{paths.size(), static_cast<cudf::size_type>(rows.size())};
+    auto const raw = expns::get_variant_fields(col, views, status.views, stream);
 
-  // extract_typed_variant_fields: decoded values, final statuses and counts
-  expns::extract_variant_fields_options options;
-  options.any_width_integer.assign(paths.size(), true);
-  options.return_statuses = true;
-  auto const typed        = expns::extract_typed_variant_fields(
-    col,
-    views,
-    std::vector<cudf::data_type>(paths.size(), cudf::data_type{cudf::type_id::INT64}),
-    options,
-    stream);
+    // extract_typed_variant_fields: decoded values, final statuses and counts
+    expns::extract_variant_fields_options options;
+    options.any_width_integer.assign(paths.size(), true);
+    options.return_statuses = true;
+    auto const typed        = expns::extract_typed_variant_fields(
+      col,
+      views,
+      std::vector<cudf::data_type>(paths.size(), cudf::data_type{cudf::type_id::INT64}),
+      options,
+      stream);
 
-  for (std::size_t p = 0; p < paths.size(); ++p) {
-    SCOPED_TRACE("path: " + paths[p]);
-    std::vector<uint8_t> want_status;
-    std::vector<int64_t> want_value;
-    std::vector<bool> want_valid;
-    for (auto const& [st, v] : expected[p]) {
-      want_status.push_back(st);
-      want_value.push_back(st == ST_SUCCESS ? v : 0);
-      want_valid.push_back(st == ST_SUCCESS);
+    for (std::size_t p = 0; p < paths.size(); ++p) {
+      SCOPED_TRACE("path: " + paths[p]);
+      std::vector<uint8_t> want_status;
+      std::vector<int64_t> want_value;
+      std::vector<bool> want_valid;
+      for (auto const& [st, v] : expected[p]) {
+        want_status.push_back(st);
+        want_value.push_back(st == ST_SUCCESS ? v : 0);
+        want_valid.push_back(st == ST_SUCCESS);
+      }
+      EXPECT_EQ(statuses_of(*status.columns[p]), want_status);
+      EXPECT_EQ(statuses_of(*typed.statuses[p]), want_status);
+      for (std::size_t s = 0; s < typed.status_counts[p].size(); ++s) {
+        EXPECT_EQ(typed.status_counts[p][s],
+                  std::count(want_status.begin(), want_status.end(), static_cast<uint8_t>(s)));
+      }
+      cudf::test::fixed_width_column_wrapper<int64_t> const want(
+        want_value.begin(), want_value.end(), want_valid.begin());
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+        typed.columns->get_column(static_cast<cudf::size_type>(p)), want);
+      auto const cast =
+        expns::cast_variant_integer(raw->get_column(static_cast<cudf::size_type>(p)).view(),
+                                    cudf::data_type{cudf::type_id::INT64},
+                                    std::nullopt,
+                                    stream);
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*cast, want);
     }
-    EXPECT_EQ(statuses_of(*status.columns[p]), want_status);
-    EXPECT_EQ(statuses_of(*typed.statuses[p]), want_status);
-    for (std::size_t s = 0; s < typed.status_counts[p].size(); ++s) {
-      EXPECT_EQ(typed.status_counts[p][s],
-                std::count(want_status.begin(), want_status.end(), static_cast<uint8_t>(s)));
-    }
-    cudf::test::fixed_width_column_wrapper<int64_t> const want(
-      want_value.begin(), want_value.end(), want_valid.begin());
-    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(typed.columns->get_column(static_cast<cudf::size_type>(p)),
-                                        want);
-    auto const cast =
-      expns::cast_variant_integer(raw->get_column(static_cast<cudf::size_type>(p)).view(),
-                                  cudf::data_type{cudf::type_id::INT64},
-                                  std::nullopt,
-                                  stream);
-    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*cast, want);
-  }
+  });
   // The batched walk must also agree with the single-path API
   expect_matches_looped_get(col, paths);
 }
@@ -4857,6 +4890,21 @@ TEST_F(SparkExactLookupTest, ManyKeyChildrenOfSmallObjects)
   std::vector<std::string> paths;
   std::vector<std::vector<lookup_result>> expected;
   for (int k = 0; k < 22; ++k) {
+    paths.push_back(std::format("$.k{:02}", k));
+    expected.push_back({k < 19 ? value_of(k) : malformed});
+  }
+  expect_lookup({row}, paths, expected);
+}
+
+TEST_F(SparkExactLookupTest, KeyChildrenInSeveralPasses)
+{
+  // More key children of one object than a linear scan compares in one pass, so the slots are
+  // scanned again for each batch of children; the out-of-range id in the last slot stops the keys
+  // still looking in every batch
+  auto const row = numbered_object(20, {{19, 250}});
+  std::vector<std::string> paths;
+  std::vector<std::vector<lookup_result>> expected;
+  for (int k = 0; k < 70; ++k) {
     paths.push_back(std::format("$.k{:02}", k));
     expected.push_back({k < 19 ? value_of(k) : malformed});
   }

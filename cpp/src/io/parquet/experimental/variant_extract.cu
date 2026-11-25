@@ -65,6 +65,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -74,6 +75,7 @@
 #include <ranges>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace cudf {
@@ -1166,13 +1168,39 @@ struct device_trie {
   uint8_t const* key_chars;
 };
 
-// Threads that walk one row together. Eight keeps most lanes busy on the small objects of typical
-// events while the reads of a row's field lists and dictionary keys still coalesce
-constexpr int locate_group_size = 8;
-// Resident blocks per SM the walk is compiled for. Three bounds it to 85 registers at the cost of a
-// small stack frame, which measured faster than both the unbounded 96 registers and the spills
-// that four blocks force
-constexpr int locate_min_blocks = 3;
+/**
+ * @brief Threads that walk one row together, from the most key children of any parent in the path
+ * tree and the average size of a row's metadata, which grows with the keys its objects use.
+ *
+ * A row's serial work (its headers, its dictionary, the checks before each step) runs on every
+ * lane of a group, so one thread per row wastes no lanes; but it keeps the most rows in flight, and
+ * once their dictionaries and field lists no longer fit in L1 a wider group, which keeps fewer rows
+ * in flight and splits a row's slots and key children among its lanes, is faster. Measured on an
+ * RTX A5000 over 1 to 64 paths and 47k to 524k rows: one thread is fastest on Spark-written rows of
+ * about 20 keys at up to 16 paths, four threads on rows of 30 to 60 keys and on Random User events,
+ * eight from about 16 key children of objects that large or 24 of any object.
+ */
+int locate_group_size(size_type max_key_edges, double metadata_bytes_per_row)
+{
+  if (metadata_bytes_per_row <= 96 && max_key_edges <= 16) { return 1; }
+  if (metadata_bytes_per_row <= 192 && max_key_edges <= 2) { return 2; }
+  if (max_key_edges >= 24 || (max_key_edges >= 16 && metadata_bytes_per_row > 192)) { return 8; }
+  return 4;
+}
+
+// Key edges a linear scan compares with each slot in one pass
+constexpr size_type linear_scan_keys = 32;
+
+// `ballot` over a walk group, for which a single thread is its own group
+template <int group_size, typename Group>
+__device__ uint32_t group_ballot(Group const& group, bool predicate)
+{
+  if constexpr (group_size == 1) {
+    return predicate ? 1u : 0u;
+  } else {
+    return group.ballot(predicate);
+  }
+}
 
 // Located values of the walk's parents are kept per group in shared memory up to this size per
 // block, else in global scratch
@@ -1185,16 +1213,16 @@ constexpr std::size_t max_global_scratch_bytes = std::size_t{32} * 1024 * 1024;
 /**
  * @brief Resolves a whole tree of VARIANT paths in each row, recording each path's result.
  *
- * Each row is walked by one group of `group_size` threads. The tree's parents are visited in
- * breadth-first order, so each is located before it is visited, and all children of a parent are
- * resolved in one pass over it:
+ * Each row is walked by one group of `group_size` threads (see `locate_group_size`). The tree's
+ * parents are visited in breadth-first order, so each is located before it is visited, and all
+ * children of a parent are resolved in one pass over it:
  *
  * - Object keys follow Spark's `Variant.getFieldByKey`. Below `binary_search_min_fields` fields
  *   the field slots are scanned in order and the first match wins, so that an out-of-range field id
  *   in any slot scanned before the match (or in any slot when the key is absent) is malformed, as
- *   Spark's `getMetadataKey` throws there; the lanes resolve the slots' keys once and compare them
- *   with every child key. From that size on each child runs Spark's binary search on its own lane.
- *   Keys compare as Java strings (`compare_as_java`).
+ *   Spark's `getMetadataKey` throws there; the lanes resolve `group_size` slots' keys at a time and
+ *   compare them with every child key still looking. From that size on each child runs Spark's
+ *   binary search on its own lane. Keys compare as Java strings (`compare_as_java`).
  * - Array indices, on the child's lane.
  *
  * A child of a parent that did not resolve reports the parent's status; a child of a primitive
@@ -1205,10 +1233,12 @@ constexpr std::size_t max_global_scratch_bytes = std::size_t{32} * 1024 * 1024;
  * `d_src_offsets`; null and unresolved rows get size 0 and are cleared in `d_null_masks[p]` when
  * masks are given. `d_statuses`, when not empty, receives each path's per-row status.
  *
+ * @tparam group_size Threads that walk one row
+ * @tparam min_blocks Resident blocks per SM the walk is compiled for, which bounds its registers
  * @tparam SharedScratch Keep the located parents in shared memory rather than `d_scratch`
  */
-template <int group_size, bool SharedScratch>
-CUDF_KERNEL __launch_bounds__(block_size, locate_min_blocks) void locate_variant_paths_kernel(
+template <int group_size, int min_blocks, bool SharedScratch>
+CUDF_KERNEL __launch_bounds__(block_size, min_blocks) void locate_variant_paths_kernel(
   cudf::lists_column_device_view metadata,
   cudf::lists_column_device_view values,
   device_trie trie,
@@ -1222,9 +1252,6 @@ CUDF_KERNEL __launch_bounds__(block_size, locate_min_blocks) void locate_variant
   uint64_t unknown_type_mask)
 {
   static_assert(cudf::detail::warp_size % group_size == 0);
-  // Enough slot chunks for any object scanned linearly
-  constexpr int linear_chunks = cudf::detail::warp_size / group_size;
-  static_assert(linear_chunks * group_size >= binary_search_min_fields - 1);
   constexpr int groups_per_block = block_size / group_size;
 
   auto const group =
@@ -1363,95 +1390,105 @@ CUDF_KERNEL __launch_bounds__(block_size, locate_min_blocks) void locate_variant
             }
           }
         } else {
-          // Linear scan. Slot `k * group_size + lane` is resolved to its dictionary key by this
-          // lane once, and `bad[k]` marks the slots of chunk `k` whose key Spark cannot read
-          cuda::std::array<size_type, linear_chunks> name_offset{};
-          cuda::std::array<size_type, linear_chunks> name_size{};
-          cuda::std::array<uint32_t, linear_chunks> name_prefix{};
-          cuda::std::array<uint32_t, linear_chunks> named{};
-          cuda::std::array<uint32_t, linear_chunks> bad{};
-#pragma unroll
-          for (int k = 0; k < linear_chunks; ++k) {
-            if (k * group_size >= layout.num_fields) { break; }
-            auto const slot = k * group_size + lane;
-            bool slot_named = false;
-            bool slot_bad   = false;
-            if (slot < layout.num_fields) {
-              auto const name = field_key(layout, parent_val, dict->first, meta.data(), slot);
-              if (name.has_value()) {
-                slot_named     = true;
-                name_offset[k] = name->start;
-                name_size[k]   = name->size;
-                name_prefix[k] = byte_prefix(meta.data() + name->start, name->size);
+          // Linear scan, in slot order. The group takes `group_size` slots at a time, each lane
+          // resolving one slot's dictionary key, and compares them with every key edge still
+          // looking (up to `linear_scan_keys` at a time). A key's first matching slot is its field;
+          // a slot whose key Spark cannot read stops every key still looking there, and one that
+          // cannot be compared with a key stops that key. The scan ends when no key is looking, so
+          // slots past the last match are not read, as Spark does not read them either
+          size_type my_edge  = -1;
+          size_type my_slot  = -1;
+          op_status my_state = op_status::MISSING_PATH;
+          int queued         = 0;
+          // Finishes the queued key edges, one per lane
+          auto const finish = [&] {
+            if (my_edge >= 0) {
+              auto const& mine = trie.edges[my_edge];
+              if (my_state != op_status::SUCCESS) {
+                emit(mine, {0, invalid_slot_size, my_state});
               } else {
-                slot_bad = true;
-              }
-            }
-            named[k] = slot_named;
-            bad[k]   = group.ballot(slot_bad);
-          }
-
-          // Each key edge's outcome is found by the whole group, then the edges are finished
-          // `group_size` at a time, edge `j` on lane `j % group_size`
-          size_type my_edge   = -1;
-          size_type my_slot   = -1;
-          op_status my_state  = op_status::MISSING_PATH;
-          auto const num_keys = key_end - key_begin;
-          for (size_type j = 0; j < num_keys; ++j) {
-            auto const edge = trie.edges[key_begin + j];
-            lookup_key const key{
-              trie.key_chars + edge.key_offset, edge.key_size, edge.key_prefix, edge.key_flags};
-            size_type found  = -1;
-            op_status result = op_status::MISSING_PATH;
-#pragma unroll
-            for (int k = 0; k < linear_chunks; ++k) {
-              if (k * group_size >= layout.num_fields) { break; }
-              int eq = 0;
-              if (named[k]) {
-                eq =
-                  equals_as_java(meta.data() + name_offset[k], name_size[k], name_prefix[k], key);
-              }
-              auto const matches = group.ballot(eq == 1);
-              // A slot whose key cannot be read, or cannot be compared, stops the scan there
-              auto const stops = bad[k] | group.ballot(eq == undecidable_compare);
-              if (matches != 0 || stops != 0) {
-                auto const first_match = matches != 0 ? __ffs(matches) : 33;
-                auto const first_stop  = stops != 0 ? __ffs(stops) : 33;
-                if (first_stop < first_match) {
-                  result = op_status::MALFORMED_VARIANT;
+                auto const [span, value_st] = object_field_value(layout, parent_val, my_slot);
+                if (value_st == op_status::SUCCESS) {
+                  emit_span(mine, span);
                 } else {
-                  found  = k * group_size + first_match - 1;
-                  result = op_status::SUCCESS;
+                  emit(mine, {0, invalid_slot_size, value_st});
                 }
-                break;
               }
+              my_edge = -1;
             }
-            if (lane == j % group_size) {
-              my_edge  = key_begin + j;
-              my_slot  = found;
-              my_state = result;
+            queued = 0;
+          };
+          // Queues a key edge whose outcome is known on the next free lane
+          auto const queue = [&](size_type e, size_type slot, op_status st) {
+            if (lane == queued) {
+              my_edge  = e;
+              my_slot  = slot;
+              my_state = st;
             }
-            if (j % group_size == group_size - 1 || j == num_keys - 1) {
-              if (my_edge >= 0) {
-                auto const& mine = trie.edges[my_edge];
-                if (my_state != op_status::SUCCESS) {
-                  emit(mine, {0, invalid_slot_size, my_state});
+            if (++queued == group_size) { finish(); }
+          };
+          for (auto batch = key_begin; batch < key_end; batch += linear_scan_keys) {
+            auto const batch_keys = cuda::std::min(key_end - batch, size_type{linear_scan_keys});
+            uint32_t looking =
+              batch_keys == linear_scan_keys ? ~uint32_t{0} : (uint32_t{1} << batch_keys) - 1;
+            for (size_type base = 0; base < layout.num_fields && looking != 0; base += group_size) {
+              auto const slot     = base + lane;
+              bool slot_named     = false;
+              bool slot_bad       = false;
+              size_type name_off  = 0;
+              size_type name_size = 0;
+              // The key's first bytes are read once a key of its size needs them
+              bool has_prefix   = false;
+              uint32_t name_pre = 0;
+              if (slot < layout.num_fields) {
+                auto const name = field_key(layout, parent_val, dict->first, meta.data(), slot);
+                if (name.has_value()) {
+                  slot_named = true;
+                  name_off   = name->start;
+                  name_size  = name->size;
                 } else {
-                  auto const [span, value_st] = object_field_value(layout, parent_val, my_slot);
-                  if (value_st == op_status::SUCCESS) {
-                    emit_span(mine, span);
-                  } else {
-                    emit(mine, {0, invalid_slot_size, value_st});
+                  slot_bad = true;
+                }
+              }
+              auto const bad = group_ballot<group_size>(group, slot_bad);
+              for (auto rest = looking; rest != 0; rest &= rest - 1) {
+                auto const j    = __ffs(rest) - 1;
+                auto const edge = trie.edges[batch + j];
+                lookup_key const key{
+                  trie.key_chars + edge.key_offset, edge.key_size, edge.key_prefix, edge.key_flags};
+                // Unless the key may equal an invalid dictionary key, equal keys have equal sizes
+                int eq = 0;
+                if (slot_named &&
+                    (name_size == key.size || (key.flags & key_flag_has_replacement) != 0)) {
+                  if (!has_prefix) {
+                    name_pre   = byte_prefix(meta.data() + name_off, name_size);
+                    has_prefix = true;
                   }
+                  eq = equals_as_java(meta.data() + name_off, name_size, name_pre, key);
                 }
-                my_edge = -1;
+                auto const matches = group_ballot<group_size>(group, eq == 1);
+                auto const stops = bad | group_ballot<group_size>(group, eq == undecidable_compare);
+                if (matches != 0 || stops != 0) {
+                  auto const first_match = matches != 0 ? __ffs(matches) : 33;
+                  auto const first_stop  = stops != 0 ? __ffs(stops) : 33;
+                  if (first_stop < first_match) {
+                    queue(batch + j, -1, op_status::MALFORMED_VARIANT);
+                  } else {
+                    queue(batch + j, base + first_match - 1, op_status::SUCCESS);
+                  }
+                  looking &= ~(uint32_t{1} << j);
+                }
               }
             }
+            for (auto rest = looking; rest != 0; rest &= rest - 1) {
+              queue(batch + __ffs(rest) - 1, -1, op_status::MISSING_PATH);
+            }
           }
+          if (queued > 0) { finish(); }
         }
       }
       // The located children are read by other lanes when their own turn comes
-      group.sync();
+      if constexpr (group_size > 1) { group.sync(); }
     }
   }
 }
@@ -2198,6 +2235,16 @@ class trie_staging {
     chars_slice_   = staging.add(key_chars_);
   }
 
+  // The most key edges of any parent
+  [[nodiscard]] size_type max_key_edges() const
+  {
+    size_type most = 0;
+    for (auto const& parent : parents_) {
+      most = std::max(most, parent.key_edges_end - parent.edges_begin);
+    }
+    return most;
+  }
+
   [[nodiscard]] device_trie get(rmm::device_uvector<std::byte> const& d_staged) const
   {
     return {staging_buffer::get(d_staged, parents_slice_),
@@ -2216,25 +2263,19 @@ class trie_staging {
   staging_buffer::slice<uint8_t> chars_slice_{};
 };
 
-/**
- * @brief Resolves every path of `trie` in every row with `locate_variant_paths_kernel`.
- *
- * Path `p`'s located size and source offset for each row go to `d_sizes[p * num_rows + row]` and
- * `d_src_offsets`; unresolved rows are cleared in `d_null_masks[p]` unless it is empty, and
- * `d_statuses`, when not empty, receives each path's per-row status.
- */
-void locate_variant_paths(variant_device_input const& input,
-                          device_trie const& trie,
-                          size_type num_paths,
-                          device_span<size_type> d_sizes,
-                          device_span<size_type> d_src_offsets,
-                          device_span<bitmask_type* const> d_null_masks,
-                          device_span<op_status* const> d_statuses,
-                          uint64_t unknown_type_mask,
-                          cuda::stream_ref stream,
-                          rmm::device_async_resource_ref temp_mr)
+// Launches `locate_variant_paths_kernel` with groups of `group_size` threads
+template <int group_size, int min_blocks>
+void launch_locate_variant_paths(variant_device_input const& input,
+                                 device_trie const& trie,
+                                 size_type num_paths,
+                                 device_span<size_type> d_sizes,
+                                 device_span<size_type> d_src_offsets,
+                                 device_span<bitmask_type* const> d_null_masks,
+                                 device_span<op_status* const> d_statuses,
+                                 uint64_t unknown_type_mask,
+                                 cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref temp_mr)
 {
-  constexpr int group_size       = locate_group_size;
   constexpr int groups_per_block = block_size / group_size;
   auto const num_rows            = input.val_view.size();
   auto const scratch_per_block =
@@ -2256,20 +2297,21 @@ void locate_variant_paths(variant_device_input const& input,
 
   auto const launch = [&](auto shared) {
     constexpr bool use_shared = decltype(shared)::value;
-    locate_variant_paths_kernel<group_size, use_shared><<<static_cast<unsigned>(num_blocks),
-                                                          block_size,
-                                                          use_shared ? scratch_per_block : 0,
-                                                          stream.get()>>>(input.metadata(),
-                                                                          input.values(),
-                                                                          trie,
-                                                                          input.row_valid(),
-                                                                          num_paths,
-                                                                          d_sizes,
-                                                                          d_src_offsets,
-                                                                          d_null_masks,
-                                                                          d_statuses,
-                                                                          d_scratch.data(),
-                                                                          unknown_type_mask);
+    locate_variant_paths_kernel<group_size, min_blocks, use_shared>
+      <<<static_cast<unsigned>(num_blocks),
+         block_size,
+         use_shared ? scratch_per_block : 0,
+         stream.get()>>>(input.metadata(),
+                         input.values(),
+                         trie,
+                         input.row_valid(),
+                         num_paths,
+                         d_sizes,
+                         d_src_offsets,
+                         d_null_masks,
+                         d_statuses,
+                         d_scratch.data(),
+                         unknown_type_mask);
   };
   if (shared_scratch) {
     launch(cuda::std::true_type{});
@@ -2277,6 +2319,63 @@ void locate_variant_paths(variant_device_input const& input,
     launch(cuda::std::false_type{});
   }
   CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+/**
+ * @brief Resolves every path of the staged tree in every row with `locate_variant_paths_kernel`.
+ *
+ * Path `p`'s located size and source offset for each row go to `d_sizes[p * num_rows + row]` and
+ * `d_src_offsets`; unresolved rows are cleared in `d_null_masks[p]` unless it is empty, and
+ * `d_statuses`, when not empty, receives each path's per-row status. The group size comes from
+ * `locate_group_size`, and the register bound of each from its measured best: one thread is
+ * compiled for two resident blocks per SM, wider groups for three (80 registers).
+ */
+void locate_variant_paths(variant_device_input const& input,
+                          trie_staging const& staged_trie,
+                          rmm::device_uvector<std::byte> const& d_staged,
+                          size_type num_paths,
+                          device_span<size_type> d_sizes,
+                          device_span<size_type> d_src_offsets,
+                          device_span<bitmask_type* const> d_null_masks,
+                          device_span<op_status* const> d_statuses,
+                          uint64_t unknown_type_mask,
+                          cuda::stream_ref stream,
+                          rmm::device_async_resource_ref temp_mr)
+{
+  auto const trie = staged_trie.get(d_staged);
+  auto const run  = [&]<int group_size, int min_blocks>() {
+    launch_locate_variant_paths<group_size, min_blocks>(input,
+                                                        trie,
+                                                        num_paths,
+                                                        d_sizes,
+                                                        d_src_offsets,
+                                                        d_null_masks,
+                                                        d_statuses,
+                                                        unknown_type_mask,
+                                                        stream,
+                                                        temp_mr);
+  };
+  auto const num_rows = input.val_view.size();
+  auto const metadata_bytes_per_row =
+    num_rows == 0
+      ? 0.0
+      : static_cast<double>(lists_column_view{input.meta_view}.child().size()) / num_rows;
+  auto group = locate_group_size(staged_trie.max_key_edges(), metadata_bytes_per_row);
+  // LIBCUDF_VARIANT_LOCATE_GROUP_SIZE, unless empty, forces the group size, for tests and tuning
+  if (auto const* forced = std::getenv("LIBCUDF_VARIANT_LOCATE_GROUP_SIZE");
+      forced != nullptr && forced[0] != '\0') {
+    std::string_view const value{forced};
+    auto const [end, error] = std::from_chars(value.data(), value.data() + value.size(), group);
+    CUDF_EXPECTS(error == std::errc{} && end == value.data() + value.size() &&
+                   (group == 1 || group == 2 || group == 4 || group == 8),
+                 "LIBCUDF_VARIANT_LOCATE_GROUP_SIZE must be 1, 2, 4 or 8");
+  }
+  switch (group) {
+    case 1: return run.template operator()<1, 2>();
+    case 2: return run.template operator()<2, 3>();
+    case 4: return run.template operator()<4, 3>();
+    default: return run.template operator()<8, 3>();
+  }
 }
 
 /**
@@ -2706,7 +2805,8 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
 
   // Resolve the whole trie per row and compute the output sizes
   locate_variant_paths(input,
-                       staged_trie.get(d_staged),
+                       staged_trie,
+                       d_staged,
                        num_paths,
                        d_sizes,
                        d_src_offsets,
@@ -3108,7 +3208,8 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
 
   // The decode writes every word of the null masks, so the walk leaves them alone
   locate_variant_paths(input,
-                       staged_trie.get(d_staged),
+                       staged_trie,
+                       d_staged,
                        num_paths,
                        d_sizes,
                        d_src_offsets,
