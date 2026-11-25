@@ -159,6 +159,70 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_VariantUtils_castVariantValue(
   JNI_CATCH(env, 0);
 }
 
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_VariantUtils_castVariantInteger(
+  JNIEnv* env, jclass, jlong value_bytes_handle, jint cudf_type_id)
+{
+  JNI_NULL_CHECK(env, value_bytes_handle, "value bytes column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const& value_bytes = *reinterpret_cast<cudf::column_view const*>(value_bytes_handle);
+    return cudf::jni::release_as_jlong(cudf::io::parquet::experimental::cast_variant_integer(
+      value_bytes,
+      cudf::jni::make_data_type(cudf_type_id, 0),
+      std::nullopt,
+      cudf::get_default_stream(),
+      cudf::get_current_device_resource_ref()));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_VariantUtils_castVariantIntegerWithStatus(
+  JNIEnv* env, jclass, jlong value_bytes_handle, jint cudf_type_id, jlong prior_status_handle)
+{
+  JNI_NULL_CHECK(env, value_bytes_handle, "value bytes column is null", nullptr);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const stream       = cudf::get_default_stream();
+    auto const mr           = cudf::get_current_device_resource_ref();
+    auto const& value_bytes = *reinterpret_cast<cudf::column_view const*>(value_bytes_handle);
+
+    std::unique_ptr<cudf::column> status;
+    if (prior_status_handle == 0) {
+      status = make_status_column(value_bytes.size(), true, stream, mr);
+    } else {
+      auto const& prior_status = *reinterpret_cast<cudf::column_view const*>(prior_status_handle);
+      status                   = std::make_unique<cudf::column>(prior_status, stream, mr);
+    }
+
+    auto status_view = status->mutable_view();
+    auto value       = cudf::io::parquet::experimental::cast_variant_integer(
+      value_bytes, cudf::jni::make_data_type(cudf_type_id, 0), status_view, stream, mr);
+    return release_variant_result(env, std::move(value), std::move(status));
+  }
+  JNI_CATCH(env, nullptr);
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_ai_rapids_cudf_VariantUtils_countVariantStatuses(JNIEnv* env, jclass, jlong status_handle)
+{
+  JNI_NULL_CHECK(env, status_handle, "status column is null", nullptr);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const& status = *reinterpret_cast<cudf::column_view const*>(status_handle);
+    auto const counts =
+      cudf::io::parquet::experimental::count_variant_statuses(status, cudf::get_default_stream());
+    cudf::jni::native_jlongArray result(env, static_cast<int>(counts.size()));
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+      result[static_cast<int>(i)] = counts[i];
+    }
+    return result.get_jArray();
+  }
+  JNI_CATCH(env, nullptr);
+}
+
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_VariantUtils_extractVariantField(
   JNIEnv* env, jclass, jlong variant_struct_handle, jstring j_path, jint cudf_type_id, jint scale)
 {
