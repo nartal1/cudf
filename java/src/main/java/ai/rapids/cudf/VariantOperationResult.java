@@ -18,6 +18,9 @@ package ai.rapids.cudf;
  * with closing this result.
  * Both columns are closed even if a close callback throws. The first failure is rethrown and
  * subsequent distinct failures are suppressed.
+ *
+ * <p>A result of {@link VariantUtils#extractTypedVariantFields} also carries the number of rows
+ * with each status, and has no status column when statuses were not requested.
  */
 @Experimental
 public final class VariantOperationResult implements AutoCloseable {
@@ -25,12 +28,14 @@ public final class VariantOperationResult implements AutoCloseable {
   private static final int STATUS_COLUMN_INDEX = 1;
 
   private ColumnVector[] columns;
+  private final long[] statusCounts;
 
   VariantOperationResult(long[] columnHandles) {
     if (columnHandles == null || columnHandles.length != 2) {
       throw new IllegalArgumentException("a Variant operation result must contain two columns");
     }
     columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
+    statusCounts = null;
   }
 
   VariantOperationResult(ColumnVector value, ColumnVector status) {
@@ -38,6 +43,19 @@ public final class VariantOperationResult implements AutoCloseable {
       throw new IllegalArgumentException("a Variant operation result must contain two columns");
     }
     columns = new ColumnVector[] {value, status};
+    statusCounts = null;
+  }
+
+  /**
+   * Wrap a value column, an optional status column and the count of rows with each status,
+   * indexed by {@link VariantOperationStatus#getNativeId()}. Takes ownership of both columns.
+   */
+  VariantOperationResult(ColumnVector value, ColumnVector status, long[] statusCounts) {
+    if (value == null || statusCounts == null) {
+      throw new IllegalArgumentException("a Variant operation result needs a value and counts");
+    }
+    columns = new ColumnVector[] {value, status};
+    this.statusCounts = statusCounts;
   }
 
   /**
@@ -52,10 +70,37 @@ public final class VariantOperationResult implements AutoCloseable {
   /**
    * Return the non-nullable UINT8 operation status column.
    *
-   * @return the status column, owned by this result
+   * @return the status column, owned by this result, or null for a result of
+   *         {@link VariantUtils#extractTypedVariantFields} made without statuses
    */
   public ColumnVector getStatus() {
     return columns[STATUS_COLUMN_INDEX];
+  }
+
+  /**
+   * Return the number of rows with each final status, computed with the value on the device and
+   * returned with it, so reading them costs no device access.
+   *
+   * @return a copy of the counts, indexed by {@link VariantOperationStatus#getNativeId()} with one
+   *         entry per status, or null if this result was not made by
+   *         {@link VariantUtils#extractTypedVariantFields}
+   */
+  public long[] getStatusCounts() {
+    return statusCounts == null ? null : statusCounts.clone();
+  }
+
+  /**
+   * Return the number of rows with {@code status}.
+   *
+   * @param status the status to count
+   * @return the count
+   * @throws IllegalStateException if this result has no status counts
+   */
+  public long getStatusCount(VariantOperationStatus status) {
+    if (statusCounts == null) {
+      throw new IllegalStateException("this Variant operation result has no status counts");
+    }
+    return statusCounts[status.getNativeId()];
   }
 
   @Override
@@ -71,6 +116,9 @@ public final class VariantOperationResult implements AutoCloseable {
     }
     Throwable error = null;
     for (ColumnVector column : toClose) {
+      if (column == null) {
+        continue;
+      }
       try {
         column.close();
       } catch (RuntimeException | Error failure) {
