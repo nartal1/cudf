@@ -40,6 +40,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
 #include <cuda/bit>
@@ -61,6 +62,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -239,7 +241,7 @@ __device__ cuda::std::optional<uint64_t> variant_value_length(device_span<uint8_
 }
 
 // Parsed offset table of a metadata dictionary blob, produced once per row by
-// `parse_metadata_dictionary` and reused for every `name_for_id` lookup along a row's path (a
+// `parse_metadata_dictionary` and reused for every `key_for_id` lookup along a row's path (a
 // path may step through several objects, each needing id-to-name resolution against the same
 // dictionary) instead of re-parsing and re-validating `meta` on every step.
 struct metadata_dictionary {
@@ -305,85 +307,200 @@ __device__ cuda::std::pair<metadata_dictionary, op_status> parse_metadata_dictio
           op_status::SUCCESS};
 }
 
-// O(1) name lookup by id: two offset reads into the metadata table. `field_id` may come directly
-// from untrusted object data (an out-of-range dictionary index), so it is bounds checked against
-// the metadata dictionary size before use, and the offset positions are computed in 64-bit
-// arithmetic to avoid overflowing `size_type` for large ids.
-__device__ cuda::std::optional<cudf::string_view> name_for_id(metadata_dictionary const& dict,
-                                                              device_span<uint8_t const> meta,
-                                                              size_type field_id)
+// Little-endian unsigned integer of 1 to 4 bytes at `p`, which the caller has bounds checked
+__device__ inline uint32_t read_le_u32(uint8_t const* p, int width)
 {
-  if (field_id < 0 || cuda::std::cmp_greater_equal(field_id, dict.num_entries)) {
-    return cuda::std::nullopt;
+  uint32_t v = p[0];
+  if (width > 1) { v |= static_cast<uint32_t>(p[1]) << 8; }
+  if (width > 2) { v |= static_cast<uint32_t>(p[2]) << 16; }
+  if (width > 3) { v |= static_cast<uint32_t>(p[3]) << 24; }
+  return v;
+}
+
+// A dictionary key: its first byte within the metadata blob and its size
+struct dictionary_key {
+  size_type start;
+  size_type size;
+};
+
+// O(1) key lookup by id: two offset reads into the metadata table. `field_id` comes from untrusted
+// object data, so it is checked against the dictionary size, as Spark's `getMetadataKey` does; the
+// offset table itself was bounds checked by `parse_metadata_dictionary`. Fails also where the key
+// would leave the declared string region, which is stricter than Spark's physical bound
+__device__ cuda::std::optional<dictionary_key> key_for_id(metadata_dictionary const& dict,
+                                                          uint8_t const* meta,
+                                                          uint32_t field_id)
+{
+  if (field_id >= static_cast<uint32_t>(dict.num_entries)) { return cuda::std::nullopt; }
+  auto const* entry =
+    meta + dict.offsets_start + static_cast<size_type>(field_id) * dict.offset_size;
+  auto const s = read_le_u32(entry, dict.offset_size);
+  auto const e = read_le_u32(entry + dict.offset_size, dict.offset_size);
+  if (e < s || e > static_cast<uint32_t>(dict.strings_declared)) { return cuda::std::nullopt; }
+  return dictionary_key{dict.strings_base + static_cast<size_type>(s),
+                        static_cast<size_type>(e - s)};
+}
+
+// Spark compares a requested key with a dictionary key as Java strings: `getMetadataKey` decodes
+// the key's bytes with Java's UTF-8 decoder, which replaces every invalid sequence with U+FFFD, and
+// `String.equals` / `String.compareTo` then compare UTF-16 code units. The helpers below give the
+// same answers from the bytes, and say so when an invalid key could make them differ.
+
+// The comparison cannot be decided from the bytes without Java's replacement decoding
+constexpr int undecidable_compare = cuda::std::numeric_limits<int>::min();
+
+// Whether `s` is well-formed UTF-8 (Unicode Table 3-7), which Java's decoder leaves unchanged
+__device__ bool is_valid_utf8(uint8_t const* s, size_type len)
+{
+  for (size_type i = 0; i < len;) {
+    auto const c = s[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    int extra  = 0;
+    uint8_t lo = 0x80;
+    uint8_t hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+      extra = 1;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      extra = 2;
+      if (c == 0xE0) { lo = 0xA0; }
+      if (c == 0xED) { hi = 0x9F; }
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      extra = 3;
+      if (c == 0xF0) { lo = 0x90; }
+      if (c == 0xF4) { hi = 0x8F; }
+    } else {
+      return false;
+    }
+    if (len - i <= extra || s[i + 1] < lo || s[i + 1] > hi) { return false; }
+    for (int k = 2; k <= extra; ++k) {
+      if ((s[i + k] & 0xC0) != 0x80) { return false; }
+    }
+    i += extra + 1;
   }
-  auto const start_pos =
-    static_cast<uint64_t>(dict.offsets_start) + static_cast<uint64_t>(field_id) * dict.offset_size;
-  auto const end_pos = start_pos + static_cast<uint64_t>(dict.offset_size);
-  if (cuda::std::cmp_greater(end_pos, meta.size())) { return cuda::std::nullopt; }
-  auto const s = read_uint64(meta, static_cast<size_type>(start_pos), dict.offset_size);
-  auto const e = read_uint64(meta, static_cast<size_type>(end_pos), dict.offset_size);
-  if (!s.has_value() || !e.has_value()) { return cuda::std::nullopt; }
-  if (e.value() < s.value() || cuda::std::cmp_greater(e.value(), dict.strings_declared)) {
-    return cuda::std::nullopt;
-  }
-  return cudf::string_view{
-    reinterpret_cast<char const*>(meta.data() + dict.strings_base + s.value()),
-    static_cast<size_type>(e.value() - s.value())};
+  return true;
 }
 
 /**
- * @brief Locate the encoded bytes of a single field within an object value by field name.
+ * @brief Compare dictionary key bytes `a` with a requested key `k` as Java compares
+ * `new String(a, UTF_8)` with `k`: by UTF-16 code units.
+ *
+ * `k` must be valid UTF-8. Where both are valid, UTF-16 order is UTF-8 byte order except that
+ * characters above U+FFFF (lead bytes F0..F4, surrogate pairs in UTF-16) sort below U+E000..U+FFFF
+ * (lead bytes EE, EF). Invalid bytes in `a` only matter where both strings have a non-ASCII
+ * character at the first difference, or where `a` stops or differs inside one of `k`'s characters.
+ *
+ * @return Negative, zero or positive as `a` sorts before, equal to or after `k`, or
+ *         `undecidable_compare` if `a` is invalid where that matters
+ */
+__device__ int compare_as_java(uint8_t const* a, size_type a_len, uint8_t const* k, size_type k_len)
+{
+  auto const n = cuda::std::min(a_len, k_len);
+  size_type i  = 0;
+  while (i < n && a[i] == k[i]) {
+    ++i;
+  }
+  if (i == n) {
+    if (a_len == k_len) { return 0; }
+    if (a_len > k_len) { return 1; }
+    // `a` is a proper prefix of `k`, unless it stops inside a character, which makes it invalid
+    return (k[a_len] & 0xC0) == 0x80 ? undecidable_compare : -1;
+  }
+  auto const x = a[i];
+  auto const y = k[i];
+  // Where `y` starts a character of `k`, the common prefix is whole characters in both, so an ASCII
+  // byte on either side decides: whatever `a` decodes to from a non-ASCII byte is above U+007F
+  bool const at_boundary = (y & 0xC0) != 0x80;
+  if (at_boundary && (x < 0x80 || y < 0x80)) { return x < y ? -1 : 1; }
+  if (!is_valid_utf8(a, a_len)) { return undecidable_compare; }
+  auto const utf16_order = [](uint8_t b) { return (b == 0xEE || b == 0xEF) ? b + 0x10 : int{b}; };
+  return utf16_order(x) < utf16_order(y) ? -1 : 1;
+}
+
+// The key is valid UTF-8. Otherwise no decoded dictionary key equals it (Java's decoder never
+// produces a lone surrogate), and its order relative to them is not decided by the bytes
+constexpr uint32_t key_flag_valid_utf8 = 1;
+// The key contains U+FFFD, so an invalid dictionary key may decode to it
+constexpr uint32_t key_flag_has_replacement = 2;
+
+// The first (up to) four bytes of `p`, little endian and zero padded
+__device__ uint32_t byte_prefix(uint8_t const* p, size_type size)
+{
+  uint32_t v = 0;
+  for (int i = 0; i < 4 && i < size; ++i) {
+    v |= static_cast<uint32_t>(p[i]) << (8 * i);
+  }
+  return v;
+}
+
+// A requested object key, as the walk compares it with dictionary keys
+struct lookup_key {
+  uint8_t const* data;
+  size_type size;
+  uint32_t prefix;  // `byte_prefix` of the key
+  uint32_t flags;   // `key_flag_*` bits
+};
+
+// `String.equals` of a dictionary key and `key`: 1 if equal, 0 if not, `undecidable_compare` if
+// that depends on how Java replaces invalid bytes. `prefix` is the dictionary key's `byte_prefix`
+__device__ int equals_as_java(uint8_t const* name,
+                              size_type name_size,
+                              uint32_t prefix,
+                              lookup_key const& key)
+{
+  if (!(key.flags & key_flag_valid_utf8)) { return 0; }
+  if (key.flags & key_flag_has_replacement) {
+    auto const cmp = compare_as_java(name, name_size, key.data, key.size);
+    return cmp == undecidable_compare ? cmp : int{cmp == 0};
+  }
+  // Byte equality is exact here: a valid dictionary key decodes to itself, and an invalid one to a
+  // string containing U+FFFD, which the key does not contain
+  if (name_size != key.size || prefix != key.prefix) { return 0; }
+  for (size_type i = 4; i < name_size; ++i) {
+    if (name[i] != key.data[i]) { return 0; }
+  }
+  return 1;
+}
+
+/**
+ * @brief Field layout of an object value.
  *
  * Object value layout, following the 1-byte value metadata header (basic_type=object in the low 2
  * bits; value_header in the high 6 bits, see decode_object_array_header):
  *
  *   bytes 1..:     num_elements   (num_elements_size bytes) = number of fields N
- *   next N*field_id_size bytes:        field_ids[0..N-1]   (sorted by field name)
+ *   next N*field_id_size bytes:        field_ids[0..N-1]
  *   next (N+1)*field_offset_size bytes: field_offsets[0..N] (relative to values_base)
  *   remaining bytes (values_base..):   the concatenated field values
  *
- * `num_elements_size`, `field_id_size`, and `field_offset_size` come from the value header (see
- * decode_object_array_header). The trailing offset `field_offsets[N]` is the total size of the
- * values region.
- *
- * Per the spec, `field_ids[0..N-1]` are ordered by the corresponding field name
- * (lexicographically), not by the numeric id value, and the values themselves may be in any order,
- * so `field_offsets` are not necessarily monotonic -- hence the value length is taken from each
- * field's own header rather than from offset deltas.
- *
- * `field_ids[0..N-1]` is ordered by name (a per-object invariant, independent of whether the
- * metadata dictionary itself happens to be sorted), so it can be binary searched directly against
- * `key` without first resolving `key` to a dictionary id: each probe turns `field_ids[mid]` into
- * its dictionary name via an O(1) lookup in `meta` (the metadata offset table is indexed directly
- * by id) and compares that name against `key`, giving O(log N) with no separate name-to-id lookup
- * over the (potentially much larger) dictionary.
- *
- * Not using thrust::lower_bound since it does not propagate entry read failures.
- *
- * @param dict The already-parsed metadata dictionary offset table for `meta` (see
- *             parse_metadata_dictionary), reused across every path step so it is not re-parsed
- *             and re-validated once per object
- * @param meta The metadata blob for this row, used to resolve field ids to names
- * @param val The object value bytes
- * @param key The name of the field to locate
- * @return The encoded bytes of the field value, or an empty span if `val` is not an object, the
- *         field is absent, or either blob is malformed
+ * The values may be in any order, so `field_offsets` are not necessarily monotonic and a field's
+ * length is taken from its own header. The trailing offset `field_offsets[N]` is the total size of
+ * the values region.
  */
-__device__ cuda::std::pair<device_span<uint8_t const>, op_status> locate_object_field(
-  metadata_dictionary const& dict,
-  device_span<uint8_t const> meta,
-  device_span<uint8_t const> val,
-  cudf::string_view key)
+struct object_layout {
+  size_type num_fields;
+  int id_size;
+  int offset_size;
+  size_type ids_start;
+  size_type offsets_start;
+  size_type values_base;
+  size_type values_region;  // Size of the values region, from the trailing offset
+};
+
+/**
+ * @brief Parse the header of an object value (`val[0]` must be an object's value metadata).
+ *
+ * Fails with MALFORMED_VARIANT if the field id or offset lists overrun `val` or the declared values
+ * region does, and with MISSING_PATH for an object of no fields, in which no key is found.
+ */
+__device__ cuda::std::pair<object_layout, op_status> parse_object_layout(
+  device_span<uint8_t const> val)
 {
   auto const val_len = static_cast<size_type>(val.size());
-  if (val_len < 1) { return {{}, op_status::MALFORMED_VARIANT}; }
-  auto const value_metadata = val[0];
-  if (decode_basic_type(value_metadata) != basic_type::OBJECT) {
-    return {{}, op_status::MISSING_PATH};
-  }
-
   auto const [offset_size, id_size, num_elements_size] =
-    decode_object_array_header(variant_value_header(value_metadata), true);
+    decode_object_array_header(variant_value_header(val[0]), true);
 
   size_type pos         = 1;
   auto const num_fields = narrow_cast(read_uint64(val, pos, num_elements_size));
@@ -393,64 +510,113 @@ __device__ cuda::std::pair<device_span<uint8_t const>, op_status> locate_object_
 
   auto const ids_start = pos;
   auto const ids_bytes = static_cast<uint64_t>(num_fields.value()) * id_size;
-  if (ids_bytes > val_len - ids_start) { return {{}, op_status::MALFORMED_VARIANT}; }
+  if (ids_bytes > static_cast<uint64_t>(val_len - ids_start)) {
+    return {{}, op_status::MALFORMED_VARIANT};
+  }
 
   auto const offsets_start = ids_start + static_cast<size_type>(ids_bytes);
   auto const offsets_bytes = (static_cast<uint64_t>(num_fields.value()) + 1) * offset_size;
-  if (offsets_bytes > val_len - offsets_start) { return {{}, op_status::MALFORMED_VARIANT}; }
+  if (offsets_bytes > static_cast<uint64_t>(val_len - offsets_start)) {
+    return {{}, op_status::MALFORMED_VARIANT};
+  }
 
   auto const values_base   = offsets_start + static_cast<size_type>(offsets_bytes);
   auto const values_extent = val_len - values_base;
 
-  // Read the sentinel (terminal offset at index num_fields) to get the authoritative end of the
-  // values region.  Using the physical remainder (values_extent) would allow a malformed object
-  // to reference bytes beyond the sentinel, passing validation despite corrupt data.
+  // The trailing offset, not the physical remainder, bounds the values region, so that a field
+  // reaching past it is malformed even when bytes follow
   auto const sentinel_raw =
     read_uint64(val, offsets_start + num_fields.value() * offset_size, offset_size);
   if (!sentinel_raw.has_value() || sentinel_raw.value() > static_cast<uint64_t>(values_extent)) {
     return {{}, op_status::MALFORMED_VARIANT};
   }
-  auto const values_region = static_cast<size_type>(sentinel_raw.value());
+  return {object_layout{.num_fields    = num_fields.value(),
+                        .id_size       = id_size,
+                        .offset_size   = offset_size,
+                        .ids_start     = ids_start,
+                        .offsets_start = offsets_start,
+                        .values_base   = values_base,
+                        .values_region = static_cast<size_type>(sentinel_raw.value())},
+          op_status::SUCCESS};
+}
 
-  // Binary search field_ids[0..N-1] by resolving each probe to its name and comparing against
-  // `key` directly
-  bool found           = false;
-  uint64_t match_start = 0;
-  size_type lo         = 0;
-  size_type hi         = num_fields.value();
-  while (lo < hi) {
-    size_type const mid = lo + (hi - lo) / 2;
-    auto const probe_id = narrow_cast(read_uint64(val, ids_start + mid * id_size, id_size));
-    if (!probe_id.has_value()) { return {{}, op_status::MALFORMED_VARIANT}; }
-    auto const probe_name = name_for_id(dict, meta, probe_id.value());
-    if (!probe_name.has_value()) { return {{}, op_status::MALFORMED_VARIANT}; }
-    int const cmp = probe_name.value().compare(key);
-    if (cmp == 0) {
-      auto const match_offset = read_uint64(val, offsets_start + mid * offset_size, offset_size);
-      if (!match_offset.has_value()) { return {{}, op_status::MALFORMED_VARIANT}; }
-      if (match_offset.value() > static_cast<uint64_t>(values_region)) {
-        return {{}, op_status::MALFORMED_VARIANT};
-      }
-      match_start = match_offset.value();
-      found       = true;
-      break;
-    }
+// The dictionary key of field `slot`, or nullopt where Spark's `getMetadataKey` fails (see
+// `key_for_id`). The field id list was bounds checked by `parse_object_layout`
+__device__ cuda::std::optional<dictionary_key> field_key(object_layout const& layout,
+                                                         device_span<uint8_t const> val,
+                                                         metadata_dictionary const& dict,
+                                                         uint8_t const* meta,
+                                                         size_type slot)
+{
+  auto const id =
+    read_le_u32(val.data() + layout.ids_start + slot * layout.id_size, layout.id_size);
+  return key_for_id(dict, meta, id);
+}
+
+// Spark searches the fields of an object of at least this many fields by binary search, and of a
+// smaller one by a linear scan (`Variant.getFieldByKey`'s BINARY_SEARCH_THRESHOLD)
+constexpr size_type binary_search_min_fields = 32;
+
+/**
+ * @brief Spark's binary search for `key` over an object of at least `binary_search_min_fields`
+ * fields.
+ *
+ * The probes are Spark's (`mid = (low + high) >>> 1` over the inclusive range), so a probe that
+ * meets an out-of-range field id fails exactly where Spark's does, and among unsorted or duplicate
+ * keys the same slot is found.
+ *
+ * @return The matching slot, or -1 with MISSING_PATH or MALFORMED_VARIANT
+ */
+__device__ cuda::std::pair<size_type, op_status> binary_search_field(
+  object_layout const& layout,
+  device_span<uint8_t const> val,
+  metadata_dictionary const& dict,
+  uint8_t const* meta,
+  lookup_key const& key)
+{
+  // Every probe of a key that is not valid UTF-8 is undecided, and there is at least one probe
+  if (!(key.flags & key_flag_valid_utf8)) { return {-1, op_status::MALFORMED_VARIANT}; }
+  int32_t low  = 0;
+  int32_t high = layout.num_fields - 1;
+  while (low <= high) {
+    auto const mid  = static_cast<int32_t>((static_cast<uint32_t>(low) + high) >> 1);
+    auto const name = field_key(layout, val, dict, meta, mid);
+    if (!name.has_value()) { return {-1, op_status::MALFORMED_VARIANT}; }
+    auto const cmp = compare_as_java(meta + name->start, name->size, key.data, key.size);
+    if (cmp == undecidable_compare) { return {-1, op_status::MALFORMED_VARIANT}; }
     if (cmp < 0) {
-      lo = mid + 1;
+      low = mid + 1;
+    } else if (cmp > 0) {
+      high = mid - 1;
     } else {
-      hi = mid;
+      return {mid, op_status::SUCCESS};
     }
   }
-  if (!found) { return {{}, op_status::MISSING_PATH}; }
+  return {-1, op_status::MISSING_PATH};
+}
 
-  auto const value     = val.subspan(values_base + match_start);
-  auto const value_len = variant_value_length(value);
-  if (!value_len.has_value()) { return {{}, op_status::MALFORMED_VARIANT}; }
-  auto const match_end = match_start + value_len.value();
-  if (match_end > static_cast<uint64_t>(values_region)) {
+/**
+ * @brief The value of field `slot`, once its key has matched.
+ *
+ * @return The field's encoded bytes, or an empty span with MALFORMED_VARIANT if its offset or its
+ *         encoded length leaves the object's values region
+ */
+__device__ cuda::std::pair<device_span<uint8_t const>, op_status> object_field_value(
+  object_layout const& layout, device_span<uint8_t const> val, size_type slot)
+{
+  // The offset list was bounds checked by `parse_object_layout`
+  auto const offset =
+    read_le_u32(val.data() + layout.offsets_start + slot * layout.offset_size, layout.offset_size);
+  if (offset > static_cast<uint32_t>(layout.values_region)) {
     return {{}, op_status::MALFORMED_VARIANT};
   }
-  return {val.subspan(values_base + match_start, value_len.value()), op_status::SUCCESS};
+  auto const start     = layout.values_base + static_cast<size_type>(offset);
+  auto const value_len = variant_value_length(val.subspan(start));
+  if (!value_len.has_value() ||
+      offset + value_len.value() > static_cast<uint64_t>(layout.values_region)) {
+    return {{}, op_status::MALFORMED_VARIANT};
+  }
+  return {val.subspan(start, value_len.value()), op_status::SUCCESS};
 }
 
 // Parse an array value header and return the sub-span of the element at `index` (0-based) within
@@ -636,96 +802,6 @@ __device__ inline cuda::std::optional<bool> decode_bool(device_span<uint8_t cons
   if (value_header == static_cast<uint8_t>(primitive_type::BOOLEAN_TRUE)) { return true; }
   if (value_header == static_cast<uint8_t>(primitive_type::BOOLEAN_FALSE)) { return false; }
   return cuda::std::nullopt;
-}
-
-// Parse an array-index step token of the form "[<N>]" into its zero-based index. Returns nullopt
-// for any malformed token or an index that does not fit in `size_type` (such an index is out of
-// range for any array, so the caller treats it as a missing element).
-__device__ cuda::std::optional<size_type> parse_index_step(cudf::string_view step)
-{
-  auto const step_size  = step.size_bytes();
-  auto const* step_data = step.data();
-  if (step_size < 3 || step_data[0] != '[' || step_data[step_size - 1] != ']') {
-    return cuda::std::nullopt;
-  }
-
-  // Accumulate directly in `size_type`; the checked-arithmetic helpers reject the token if the
-  // running value overflows, which means the index is out of range for any array and the caller
-  // treats it as a missing element.
-  size_type index = 0;
-  for (size_type k = 1; k < step_size - 1; ++k) {
-    char const c = step_data[k];
-    if (c < '0' || c > '9') { return cuda::std::nullopt; }
-    if (cuda::mul_overflow(index, index, size_type{10}) ||
-        cuda::add_overflow(index, index, static_cast<size_type>(c - '0'))) {
-      return cuda::std::nullopt;
-    }
-  }
-  return index;
-}
-
-// The steps of a path, as a range of concatenated step strings: step `i` is the bytes
-// `chars[offsets[i] : offsets[i + 1]]`
-struct path_steps {
-  size_type const* offsets;
-  char const* chars;
-  size_type count;
-
-  [[nodiscard]] __device__ size_type size() const { return count; }
-  [[nodiscard]] __device__ cudf::string_view operator[](size_type i) const
-  {
-    return {chars + offsets[i], offsets[i + 1] - offsets[i]};
-  }
-};
-
-// Walk a path of object-key or array-index steps level by level starting at `val` and return
-// the span of the final value (subspan of `val`). Returns an empty span on failure.
-//
-// Each path step is either:
-//   - "<name>"  -> descend into an object by dictionary key, or
-//   - "[<N>]"   -> descend into an array by zero-based integer index.
-// The step kind is inferred from the first byte (`'['` means index).
-//
-// A step taken from a primitive whose type ID is set in `unknown_type_mask` fails with
-// `UNKNOWN_TYPE` rather than `MISSING_PATH`, so that a caller can tell a path that is absent from
-// one that runs through a value it cannot interpret. The final value is not checked.
-__device__ cuda::std::pair<device_span<uint8_t const>, op_status> resolve_path(
-  device_span<uint8_t const> meta,
-  device_span<uint8_t const> val,
-  path_steps path,
-  cuda::std::optional<cuda::std::pair<metadata_dictionary, op_status>>& dict,
-  uint64_t unknown_type_mask)
-{
-  device_span<uint8_t const> sub_val = val;
-  for (size_type i = 0; i < path.size(); ++i) {
-    if (is_masked_primitive(sub_val, unknown_type_mask)) { return {{}, op_status::UNKNOWN_TYPE}; }
-    auto const step = path[i];
-    if (step.size_bytes() >= 1 && step.data()[0] == '[') {
-      auto const index = parse_index_step(step);
-      if (!index.has_value()) { return {{}, op_status::MISSING_PATH}; }
-      auto const [span, st] = locate_array_element(sub_val, index.value());
-      if (st != op_status::SUCCESS) { return {{}, st}; }
-      sub_val = span;
-    } else {
-      if (!dict.has_value()) { dict = parse_metadata_dictionary(meta); }
-      if (dict->second != op_status::SUCCESS) { return {{}, dict->second}; }
-      auto const [span, st] = locate_object_field(dict->first, meta, sub_val, step);
-      if (st != op_status::SUCCESS) { return {{}, st}; }
-      sub_val = span;
-    }
-
-    if (i + 1 < path.size()) {
-      if (is_masked_primitive(sub_val, unknown_type_mask)) { return {{}, op_status::UNKNOWN_TYPE}; }
-      // VARIANT null before the end of the path is missing_path per spec.
-      if (is_variant_null(sub_val)) { return {{}, op_status::MISSING_PATH}; }
-    }
-    // A zero-length resolved value is not decodable; the value-only path drops the row.
-    if (sub_val.empty()) { return {{}, op_status::MALFORMED_VARIANT}; }
-  }
-
-  // Terminal VARIANT null: return the bytes with variant_null status.
-  if (is_variant_null(sub_val)) { return {sub_val, op_status::VARIANT_NULL}; }
-  return {sub_val, op_status::SUCCESS};
 }
 
 __device__ cuda::std::optional<device_span<uint8_t const>> decode_string(
@@ -1039,19 +1115,6 @@ __device__ device_span<uint8_t const> slot_span(device_span<uint8_t const> val,
   return val.subspan(result.src_offset, result.size);
 }
 
-// Tries up to this deep are walked with a per-thread stack in local memory. The stack is indexed
-// by depth at run time, so it cannot live in registers, but local memory is per-thread and the
-// hardware coalesces it across a warp. A deeper trie uses a global scratch allocation instead
-constexpr size_type max_local_trie_depth = 16;
-
-// Global scratch is per thread, so its grid is capped to keep the allocation independent of the row
-// count, and its total is capped because the trie depth is bounded only by the number of paths
-constexpr int max_global_scratch_blocks        = 256;
-constexpr std::size_t max_global_scratch_bytes = std::size_t{32} * 1024 * 1024;
-
-// Dynamic shared memory up to this size needs no opt-in on any supported architecture
-constexpr std::size_t max_shared_trie_bytes = std::size_t{48} * 1024;
-
 // Temporary memory CUB's batched copy reserves per (path, row) pair
 constexpr std::size_t copy_temp_bytes_per_pair = 24;
 // Pairs per batched copy call, to cap its temporary memory
@@ -1063,128 +1126,332 @@ CUDF_HOST_DEVICE constexpr int64_t flat_index(size_type path, size_type row, siz
   return static_cast<int64_t>(path) * num_rows + row;
 }
 
+// Spark's `Variant` constructor, which every `variant_get` runs on its input first, rejects these
+// sizes with VARIANT_CONSTRUCTOR_SIZE_LIMIT
+constexpr std::size_t spark_variant_size_limit = std::size_t{1} << 24;
+
+// Whether a row passes the checks Spark's `Variant` constructor makes before any path step:
+// non-empty metadata of version 1, and neither blob over the size limit
+__device__ bool passes_variant_constructor_checks(device_span<uint8_t const> meta,
+                                                  device_span<uint8_t const> val)
+{
+  return !meta.empty() && (meta[0] & 0x0F) == variant_version_v1 &&
+         meta.size() <= spark_variant_size_limit && val.size() <= spark_variant_size_limit;
+}
+
+// One step of the path tree as the walk reads it: from a parent value to one of its children
+struct trie_edge {
+  size_type key_offset;  // Key bytes in `device_trie::key_chars` (key edges)
+  size_type key_size;
+  uint32_t key_prefix;    // `byte_prefix` of the key
+  uint32_t key_flags;     // `key_flag_*` bits
+  size_type array_index;  // Element index (index edges)
+  size_type child;        // Parent index of the edge's node, or -1 if nothing continues past it
+  size_type paths_begin;  // The input paths that end here: `path_indices[paths_begin, paths_end)`
+  size_type paths_end;
+};
+
+// A value with children: its edges are `[edges_begin, edges_end)`, the key edges first
+struct trie_parent {
+  size_type edges_begin;
+  size_type key_edges_end;
+  size_type edges_end;
+};
+
+// The path tree as the walk reads it, once uploaded
+struct device_trie {
+  device_span<trie_parent const> parents;
+  device_span<trie_edge const> edges;
+  device_span<size_type const> path_indices;
+  uint8_t const* key_chars;
+};
+
+// Threads that walk one row together. Eight keeps most lanes busy on the small objects of typical
+// events while the reads of a row's field lists and dictionary keys still coalesce
+constexpr int locate_group_size = 8;
+// Resident blocks per SM the walk is compiled for. Three bounds it to 85 registers at the cost of a
+// small stack frame, which measured faster than both the unbounded 96 registers and the spills
+// that four blocks force
+constexpr int locate_min_blocks = 3;
+
+// Located values of the walk's parents are kept per group in shared memory up to this size per
+// block, else in global scratch
+constexpr std::size_t max_shared_scratch_bytes = std::size_t{16} * 1024;
+
+// Global scratch is per group, so its grid is capped to keep the allocation independent of the row
+// count, and its total is capped because the number of parents is bounded only by the paths
+constexpr std::size_t max_global_scratch_bytes = std::size_t{32} * 1024 * 1024;
+
 /**
- * @brief Resolves a whole trie of VARIANT paths in each row, recording each path's result.
+ * @brief Resolves a whole tree of VARIANT paths in each row, recording each path's result.
  *
- * Slots are visited in pre-order keeping one located value per depth, so a shared prefix resolves
- * once per row and a failed prefix fails its whole subtree.
+ * Each row is walked by one group of `group_size` threads. The tree's parents are visited in
+ * breadth-first order, so each is located before it is visited, and all children of a parent are
+ * resolved in one pass over it:
+ *
+ * - Object keys follow Spark's `Variant.getFieldByKey`. Below `binary_search_min_fields` fields
+ *   the field slots are scanned in order and the first match wins, so that an out-of-range field id
+ *   in any slot scanned before the match (or in any slot when the key is absent) is malformed, as
+ *   Spark's `getMetadataKey` throws there; the lanes resolve the slots' keys once and compare them
+ *   with every child key. From that size on each child runs Spark's binary search on its own lane.
+ *   Keys compare as Java strings (`compare_as_java`).
+ * - Array indices, on the child's lane.
+ *
+ * A child of a parent that did not resolve reports the parent's status; a child of a primitive
+ * whose type ID is in `unknown_type_mask` reports UNKNOWN_TYPE. A row that fails Spark's `Variant`
+ * constructor checks is malformed on every path.
  *
  * Path `p`'s size and source offset for each row go to `d_sizes[p * num_rows + row]` and
- * `d_src_offsets`; null and unresolved rows get size 0 and are cleared in `d_null_masks[p]`.
- * `d_statuses`, when not empty, receives each path's per-row status. `unknown_type_mask` is passed
- * to `resolve_path`.
+ * `d_src_offsets`; null and unresolved rows get size 0 and are cleared in `d_null_masks[p]` when
+ * masks are given. `d_statuses`, when not empty, receives each path's per-row status.
  *
- * @tparam UseLocalScratch Keep the per-depth values in local memory rather than `d_scratch`
+ * @tparam SharedScratch Keep the located parents in shared memory rather than `d_scratch`
  */
-template <bool UseLocalScratch>
-CUDF_KERNEL __launch_bounds__(block_size) void locate_variant_field_trie_kernel(
+template <int group_size, bool SharedScratch>
+CUDF_KERNEL __launch_bounds__(block_size, locate_min_blocks) void locate_variant_paths_kernel(
   cudf::lists_column_device_view metadata,
   cudf::lists_column_device_view values,
-  device_span<size_type const> step_offsets,
-  char const* step_chars,
-  device_span<size_type const> slot_steps,
-  device_span<size_type const> slot_depth,
-  device_span<size_type const> path_offsets,
-  device_span<size_type const> path_indices,
+  device_trie trie,
   bitmask_type const* d_row_valid,
-  bool stage_trie,
+  size_type num_paths,
   device_span<size_type> d_sizes,
   device_span<size_type> d_src_offsets,
-  device_span<bitmask_type* const> d_null_masks,
-  device_span<op_status* const> d_statuses,  // empty when no status was requested
-  device_span<slot_result> d_scratch,
+  device_span<bitmask_type* const> d_null_masks,  // empty when the caller rebuilds validity
+  device_span<op_status* const> d_statuses,       // empty when no status was requested
+  slot_result* d_scratch,
   uint64_t unknown_type_mask)
 {
-  auto const num_rows  = values.size();
-  auto const num_slots = static_cast<size_type>(slot_depth.size());
-  auto const num_paths = static_cast<size_type>(d_null_masks.size());
-  auto const tid       = cudf::detail::grid_1d::global_thread_id<block_size>();
-  auto const stride    = cudf::detail::grid_1d::grid_stride<block_size>();
+  static_assert(cudf::detail::warp_size % group_size == 0);
+  // Enough slot chunks for any object scanned linearly
+  constexpr int linear_chunks = cudf::detail::warp_size / group_size;
+  static_assert(linear_chunks * group_size >= binary_search_min_fields - 1);
+  constexpr int groups_per_block = block_size / group_size;
 
-  // The trie arrays are read for every (row, slot) pair but are the same for the whole block, so
-  // they are staged in shared memory when the launch reserved room for them
-  if (stage_trie) {
-    extern __shared__ size_type shared_trie[];
-    auto* next       = shared_trie;
-    auto const stage = [&](device_span<size_type const>& span) {
-      for (auto i = static_cast<std::size_t>(threadIdx.x); i < span.size(); i += block_size) {
-        next[i] = span[i];
-      }
-      span = device_span<size_type const>{next, span.size()};
-      next += span.size();
-    };
-    stage(slot_steps);
-    stage(slot_depth);
-    stage(path_offsets);
-    stage(path_indices);
-    __syncthreads();
-  }
+  auto const group =
+    cooperative_groups::tiled_partition<group_size>(cooperative_groups::this_thread_block());
+  auto const lane           = static_cast<int>(group.thread_rank());
+  auto const group_in_block = static_cast<int>(threadIdx.x) / group_size;
+  auto const first_group =
+    static_cast<thread_index_type>(blockIdx.x) * groups_per_block + group_in_block;
+  auto const num_groups  = static_cast<thread_index_type>(gridDim.x) * groups_per_block;
+  auto const num_rows    = values.size();
+  auto const num_parents = static_cast<size_type>(trie.parents.size());
+  // The root is the whole value and needs no scratch
+  auto const scratch_per_group = static_cast<thread_index_type>(num_parents - 1);
 
-  // Global scratch is depth-major so that a warp's accesses at each level are coalesced
-  [[maybe_unused]] cuda::std::array<slot_result, UseLocalScratch ? max_local_trie_depth : 1>
-    local_stack;
-  auto located = [&](size_type depth) -> slot_result& {
-    if constexpr (UseLocalScratch) {
-      return local_stack[depth];
-    } else {
-      return d_scratch[static_cast<std::size_t>(depth) * stride + tid];
-    }
-  };
+  extern __shared__ slot_result shared_scratch[];
+  slot_result* const located = SharedScratch ? shared_scratch + group_in_block * scratch_per_group
+                                             : d_scratch + first_group * scratch_per_group;
 
-  for (auto row = tid; row < num_rows; row += stride) {
-    bool const row_valid = d_row_valid == nullptr || cudf::bit_is_set(d_row_valid, row);
+  for (auto row_idx = first_group; row_idx < num_rows; row_idx += num_groups) {
+    auto const row = static_cast<size_type>(row_idx);
 
-    if (!row_valid) {
-      for (size_type path = 0; path < num_paths; ++path) {
-        auto const out     = flat_index(path, row, num_rows);
+    auto const write_output = [&](size_type path, slot_result const& result) {
+      auto const out = flat_index(path, row, num_rows);
+      if (!d_statuses.empty()) { d_statuses[path][row] = result.status; }
+      if (result.is_valid()) {
+        d_sizes[out]       = result.size;
+        d_src_offsets[out] = result.src_offset;
+      } else {
         d_sizes[out]       = 0;
         d_src_offsets[out] = 0;
-        cudf::clear_bit(d_null_masks[path], row);
-        if (!d_statuses.empty()) { d_statuses[path][row] = op_status::ROW_NULL; }
+        if (!d_null_masks.empty()) { cudf::clear_bit(d_null_masks[path], row); }
+      }
+    };
+
+    bool const row_valid = d_row_valid == nullptr || cudf::bit_is_set(d_row_valid, row);
+    auto const row_data  = metadata_and_value_at(metadata, values, row);
+    auto const meta      = row_data.first;
+    auto const val       = row_data.second;
+    if (!row_valid || !passes_variant_constructor_checks(meta, val)) {
+      slot_result const failed{
+        0, invalid_slot_size, row_valid ? op_status::MALFORMED_VARIANT : op_status::ROW_NULL};
+      for (auto path = lane; path < num_paths; path += group_size) {
+        write_output(path, failed);
       }
       continue;
     }
 
-    auto const [meta, val] = metadata_and_value_at(metadata, values, row);
+    // Records the result of one edge: the outputs of the paths ending there, and the located value
+    // of a parent for its own visit. Run by the edge's lane
+    auto const emit = [&](trie_edge const& edge, slot_result const& result) {
+      for (auto i = edge.paths_begin; i < edge.paths_end; ++i) {
+        write_output(trie.path_indices[i], result);
+      }
+      if (edge.child > 0) { located[edge.child - 1] = result; }
+    };
+    auto const emit_span = [&](trie_edge const& edge, device_span<uint8_t const> span) {
+      // A zero-length value is not decodable, and a VARIANT null keeps its bytes
+      if (span.empty()) {
+        emit(edge, {0, invalid_slot_size, op_status::MALFORMED_VARIANT});
+      } else {
+        emit(
+          edge,
+          make_slot_result(span,
+                           val.data(),
+                           is_variant_null(span) ? op_status::VARIANT_NULL : op_status::SUCCESS));
+      }
+    };
+    auto const fail_edges = [&](size_type begin, size_type end, op_status status) {
+      for (auto e = begin + lane; e < end; e += group_size) {
+        emit(trie.edges[e], {0, invalid_slot_size, status});
+      }
+    };
+
+    // The dictionary is parsed once per row, on the first object that needs it
     cuda::std::optional<cuda::std::pair<metadata_dictionary, op_status>> dict;
 
-    for (size_type slot = 0; slot < num_slots; ++slot) {
-      auto const depth = slot_depth[slot];
-      // An empty value blob resolves nothing, and a slot under one that did not resolve reports
-      // its parent's reason rather than what probing an empty value would say
-      auto const parent = depth == 0 ? val : slot_span(val, located(depth - 1));
-      auto const parent_status =
-        depth == 0 ? (val.empty() ? op_status::MALFORMED_VARIANT : op_status::SUCCESS)
-                   : located(depth - 1).status;
+    for (size_type p = 0; p < num_parents; ++p) {
+      auto const parent_node = trie.parents[p];
+      auto const parent      = p == 0
+                                 ? slot_result{0, static_cast<size_type>(val.size()), op_status::SUCCESS}
+                                 : located[p - 1];
+      auto const parent_val  = slot_span(val, parent);
+      auto const key_begin   = parent_node.edges_begin;
+      auto const key_end     = parent_node.key_edges_end;
+      auto const edges_end   = parent_node.edges_end;
 
-      auto& result = located(depth);
-      if (parent.empty()) {
-        result = {0, invalid_slot_size, parent_status};
+      if (parent_val.empty()) {
+        // A parent that did not resolve passes on its reason; an empty value blob is malformed
+        fail_edges(key_begin,
+                   edges_end,
+                   p == 0 || parent.is_valid() ? op_status::MALFORMED_VARIANT : parent.status);
+      } else if (is_masked_primitive(parent_val, unknown_type_mask)) {
+        fail_edges(key_begin, edges_end, op_status::UNKNOWN_TYPE);
+      } else if (decode_basic_type(parent_val[0]) == basic_type::ARRAY) {
+        fail_edges(key_begin, key_end, op_status::MISSING_PATH);
+        for (auto e = key_end + lane; e < edges_end; e += group_size) {
+          auto const edge       = trie.edges[e];
+          auto const [span, st] = locate_array_element(parent_val, edge.array_index);
+          if (st == op_status::SUCCESS) {
+            emit_span(edge, span);
+          } else {
+            emit(edge, {0, invalid_slot_size, st});
+          }
+        }
+      } else if (decode_basic_type(parent_val[0]) != basic_type::OBJECT) {
+        fail_edges(key_begin, edges_end, op_status::MISSING_PATH);
       } else {
-        auto const [field, status] =
-          resolve_path(meta,
-                       parent,
-                       path_steps{step_offsets.data() + slot_steps[slot],
-                                  step_chars,
-                                  slot_steps[slot + 1] - slot_steps[slot]},
-                       dict,
-                       unknown_type_mask);
-        result = make_slot_result(field, val.data(), status);
-      }
-
-      for (auto out_idx = path_offsets[slot]; out_idx < path_offsets[slot + 1]; ++out_idx) {
-        auto const path = path_indices[out_idx];
-        auto const out  = flat_index(path, row, num_rows);
-        if (!d_statuses.empty()) { d_statuses[path][row] = result.status; }
-        if (result.is_valid()) {
-          d_sizes[out]       = result.size;
-          d_src_offsets[out] = result.src_offset;
+        fail_edges(key_end, edges_end, op_status::MISSING_PATH);
+        auto const [layout, layout_status] = parse_object_layout(parent_val);
+        if (layout_status == op_status::SUCCESS && key_begin < key_end && !dict.has_value()) {
+          dict = parse_metadata_dictionary(meta);
+        }
+        auto const status = layout_status != op_status::SUCCESS ? layout_status
+                            : key_begin < key_end               ? dict->second
+                                                                : op_status::SUCCESS;
+        if (key_begin == key_end) {
+          // No key children
+        } else if (status != op_status::SUCCESS) {
+          fail_edges(key_begin, key_end, status);
+        } else if (layout.num_fields >= binary_search_min_fields) {
+          for (auto e = key_begin + lane; e < key_end; e += group_size) {
+            auto const edge = trie.edges[e];
+            lookup_key const key{
+              trie.key_chars + edge.key_offset, edge.key_size, edge.key_prefix, edge.key_flags};
+            auto const [slot, st] =
+              binary_search_field(layout, parent_val, dict->first, meta.data(), key);
+            if (st != op_status::SUCCESS) {
+              emit(edge, {0, invalid_slot_size, st});
+              continue;
+            }
+            auto const [span, value_st] = object_field_value(layout, parent_val, slot);
+            if (value_st == op_status::SUCCESS) {
+              emit_span(edge, span);
+            } else {
+              emit(edge, {0, invalid_slot_size, value_st});
+            }
+          }
         } else {
-          d_sizes[out]       = 0;
-          d_src_offsets[out] = 0;
-          cudf::clear_bit(d_null_masks[path], row);
+          // Linear scan. Slot `k * group_size + lane` is resolved to its dictionary key by this
+          // lane once, and `bad[k]` marks the slots of chunk `k` whose key Spark cannot read
+          cuda::std::array<size_type, linear_chunks> name_offset{};
+          cuda::std::array<size_type, linear_chunks> name_size{};
+          cuda::std::array<uint32_t, linear_chunks> name_prefix{};
+          cuda::std::array<uint32_t, linear_chunks> named{};
+          cuda::std::array<uint32_t, linear_chunks> bad{};
+#pragma unroll
+          for (int k = 0; k < linear_chunks; ++k) {
+            if (k * group_size >= layout.num_fields) { break; }
+            auto const slot = k * group_size + lane;
+            bool slot_named = false;
+            bool slot_bad   = false;
+            if (slot < layout.num_fields) {
+              auto const name = field_key(layout, parent_val, dict->first, meta.data(), slot);
+              if (name.has_value()) {
+                slot_named     = true;
+                name_offset[k] = name->start;
+                name_size[k]   = name->size;
+                name_prefix[k] = byte_prefix(meta.data() + name->start, name->size);
+              } else {
+                slot_bad = true;
+              }
+            }
+            named[k] = slot_named;
+            bad[k]   = group.ballot(slot_bad);
+          }
+
+          // Each key edge's outcome is found by the whole group, then the edges are finished
+          // `group_size` at a time, edge `j` on lane `j % group_size`
+          size_type my_edge   = -1;
+          size_type my_slot   = -1;
+          op_status my_state  = op_status::MISSING_PATH;
+          auto const num_keys = key_end - key_begin;
+          for (size_type j = 0; j < num_keys; ++j) {
+            auto const edge = trie.edges[key_begin + j];
+            lookup_key const key{
+              trie.key_chars + edge.key_offset, edge.key_size, edge.key_prefix, edge.key_flags};
+            size_type found  = -1;
+            op_status result = op_status::MISSING_PATH;
+#pragma unroll
+            for (int k = 0; k < linear_chunks; ++k) {
+              if (k * group_size >= layout.num_fields) { break; }
+              int eq = 0;
+              if (named[k]) {
+                eq =
+                  equals_as_java(meta.data() + name_offset[k], name_size[k], name_prefix[k], key);
+              }
+              auto const matches = group.ballot(eq == 1);
+              // A slot whose key cannot be read, or cannot be compared, stops the scan there
+              auto const stops = bad[k] | group.ballot(eq == undecidable_compare);
+              if (matches != 0 || stops != 0) {
+                auto const first_match = matches != 0 ? __ffs(matches) : 33;
+                auto const first_stop  = stops != 0 ? __ffs(stops) : 33;
+                if (first_stop < first_match) {
+                  result = op_status::MALFORMED_VARIANT;
+                } else {
+                  found  = k * group_size + first_match - 1;
+                  result = op_status::SUCCESS;
+                }
+                break;
+              }
+            }
+            if (lane == j % group_size) {
+              my_edge  = key_begin + j;
+              my_slot  = found;
+              my_state = result;
+            }
+            if (j % group_size == group_size - 1 || j == num_keys - 1) {
+              if (my_edge >= 0) {
+                auto const& mine = trie.edges[my_edge];
+                if (my_state != op_status::SUCCESS) {
+                  emit(mine, {0, invalid_slot_size, my_state});
+                } else {
+                  auto const [span, value_st] = object_field_value(layout, parent_val, my_slot);
+                  if (value_st == op_status::SUCCESS) {
+                    emit_span(mine, span);
+                  } else {
+                    emit(mine, {0, invalid_slot_size, value_st});
+                  }
+                }
+                my_edge = -1;
+              }
+            }
+          }
         }
       }
+      // The located children are read by other lanes when their own turn comes
+      group.sync();
     }
   }
 }
@@ -1850,73 +2117,115 @@ struct variant_device_input {
   [[nodiscard]] bitmask_type const* row_valid() const { return row_mask.data(); }
 };
 
-// The trie arrays the walk reads, once uploaded
-struct device_trie {
-  device_span<size_type const> step_offsets;
-  char const* step_chars;
-  device_span<size_type const> slot_steps;
-  device_span<size_type const> slot_depth;
-  device_span<size_type const> path_offsets;
-  device_span<size_type const> path_indices;
-  size_type depth;  // One more than the deepest slot's depth
-};
+// Whether `s` is well-formed UTF-8; the host twin of `is_valid_utf8`
+bool is_valid_utf8_host(std::string_view s)
+{
+  auto const* const bytes = reinterpret_cast<uint8_t const*>(s.data());
+  auto const len          = s.size();
+  for (std::size_t i = 0; i < len;) {
+    auto const c = bytes[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    std::size_t extra = 0;
+    uint8_t lo        = 0x80;
+    uint8_t hi        = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+      extra = 1;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      extra = 2;
+      if (c == 0xE0) { lo = 0xA0; }
+      if (c == 0xED) { hi = 0x9F; }
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      extra = 3;
+      if (c == 0xF0) { lo = 0x90; }
+      if (c == 0xF4) { hi = 0x8F; }
+    } else {
+      return false;
+    }
+    if (len - i <= extra || bytes[i + 1] < lo || bytes[i + 1] > hi) { return false; }
+    for (std::size_t k = 2; k <= extra; ++k) {
+      if ((bytes[i + k] & 0xC0) != 0x80) { return false; }
+    }
+    i += extra + 1;
+  }
+  return true;
+}
 
-// Adds a trie's arrays to a staging buffer, keeping the flattened step strings alive until the
-// upload, and finds them in the uploaded buffer
+// Builds the device form of a path tree in a staging buffer, keeping the host arrays alive until
+// the upload, and finds them in the uploaded buffer
 class trie_staging {
  public:
   trie_staging(detail::variant_path_trie const& trie, staging_buffer& staging)
-    : step_offsets_(trie.steps.size() + 1, 0),
-      depth_{1 + *std::max_element(trie.slot_depth.begin(), trie.slot_depth.end())}
   {
-    auto const step_sizes = trie.steps | std::views::transform([](std::string const& step) {
-                              return static_cast<size_type>(step.size());
-                            });
-    std::inclusive_scan(step_sizes.begin(), step_sizes.end(), step_offsets_.begin() + 1);
-    step_chars_.reserve(step_offsets_.back());
-    for (auto const& step : trie.steps) {
-      step_chars_.insert(step_chars_.end(), step.begin(), step.end());
+    auto const num_edges = trie.edge_steps.size();
+    edges_.reserve(num_edges);
+    for (std::size_t e = 0; e < num_edges; ++e) {
+      auto const& step = trie.edge_steps[e];
+      trie_edge edge{};
+      edge.child       = trie.edge_child[e];
+      edge.paths_begin = trie.path_offsets[e];
+      edge.paths_end   = trie.path_offsets[e + 1];
+      edge.array_index = -1;
+      if (step.front() == '[') {
+        // The path parser has checked that the index fits
+        std::from_chars(step.data() + 1, step.data() + step.size() - 1, edge.array_index);
+      } else {
+        edge.key_offset = static_cast<size_type>(key_chars_.size());
+        edge.key_size   = static_cast<size_type>(step.size());
+        for (std::size_t i = 0; i < 4 && i < step.size(); ++i) {
+          edge.key_prefix |= static_cast<uint32_t>(static_cast<uint8_t>(step[i])) << (8 * i);
+        }
+        if (is_valid_utf8_host(step)) { edge.key_flags |= key_flag_valid_utf8; }
+        if (step.find("\xEF\xBF\xBD") != std::string::npos) {
+          edge.key_flags |= key_flag_has_replacement;
+        }
+        key_chars_.insert(key_chars_.end(), step.begin(), step.end());
+      }
+      edges_.push_back(edge);
     }
-    slot_steps_   = staging.add(trie.slot_steps);
-    slot_depth_   = staging.add(trie.slot_depth);
-    path_offsets_ = staging.add(trie.path_offsets);
-    path_indices_ = staging.add(trie.path_indices);
-    steps_        = staging.add(step_offsets_);
-    chars_        = staging.add(step_chars_);
+    auto const num_parents = trie.parent_key_edges.size();
+    parents_.reserve(num_parents);
+    for (std::size_t p = 0; p < num_parents; ++p) {
+      parents_.push_back({trie.parent_edges[p],
+                          trie.parent_edges[p] + trie.parent_key_edges[p],
+                          trie.parent_edges[p + 1]});
+    }
+    parents_slice_ = staging.add(parents_);
+    edges_slice_   = staging.add(edges_);
+    paths_slice_   = staging.add(trie.path_indices);
+    chars_slice_   = staging.add(key_chars_);
   }
 
   [[nodiscard]] device_trie get(rmm::device_uvector<std::byte> const& d_staged) const
   {
-    return {staging_buffer::get(d_staged, steps_),
-            staging_buffer::get(d_staged, chars_).data(),
-            staging_buffer::get(d_staged, slot_steps_),
-            staging_buffer::get(d_staged, slot_depth_),
-            staging_buffer::get(d_staged, path_offsets_),
-            staging_buffer::get(d_staged, path_indices_),
-            depth_};
+    return {staging_buffer::get(d_staged, parents_slice_),
+            staging_buffer::get(d_staged, edges_slice_),
+            staging_buffer::get(d_staged, paths_slice_),
+            staging_buffer::get(d_staged, chars_slice_).data()};
   }
 
  private:
-  std::vector<size_type> step_offsets_;
-  std::vector<char> step_chars_;
-  size_type depth_;
-  staging_buffer::slice<size_type> slot_steps_{};
-  staging_buffer::slice<size_type> slot_depth_{};
-  staging_buffer::slice<size_type> path_offsets_{};
-  staging_buffer::slice<size_type> path_indices_{};
-  staging_buffer::slice<size_type> steps_{};
-  staging_buffer::slice<char> chars_{};
+  std::vector<trie_parent> parents_;
+  std::vector<trie_edge> edges_;
+  std::vector<uint8_t> key_chars_;
+  staging_buffer::slice<trie_parent> parents_slice_{};
+  staging_buffer::slice<trie_edge> edges_slice_{};
+  staging_buffer::slice<size_type> paths_slice_{};
+  staging_buffer::slice<uint8_t> chars_slice_{};
 };
 
 /**
- * @brief Resolves every path of `trie` in every row with `locate_variant_field_trie_kernel`.
+ * @brief Resolves every path of `trie` in every row with `locate_variant_paths_kernel`.
  *
  * Path `p`'s located size and source offset for each row go to `d_sizes[p * num_rows + row]` and
- * `d_src_offsets`; unresolved rows are cleared in `d_null_masks[p]`, and `d_statuses`, when not
- * empty, receives each path's per-row status.
+ * `d_src_offsets`; unresolved rows are cleared in `d_null_masks[p]` unless it is empty, and
+ * `d_statuses`, when not empty, receives each path's per-row status.
  */
 void locate_variant_paths(variant_device_input const& input,
                           device_trie const& trie,
+                          size_type num_paths,
                           device_span<size_type> d_sizes,
                           device_span<size_type> d_src_offsets,
                           device_span<bitmask_type* const> d_null_masks,
@@ -1925,54 +2234,44 @@ void locate_variant_paths(variant_device_input const& input,
                           cuda::stream_ref stream,
                           rmm::device_async_resource_ref temp_mr)
 {
-  auto const num_rows = input.val_view.size();
-  // The walk keeps one located value per trie level, so only a pathologically deep trie needs
-  // scratch outside the thread
-  bool const use_local_scratch = trie.depth <= max_local_trie_depth;
-  auto const grid              = cudf::detail::grid_1d{num_rows, block_size};
-  // Blocks that fit in the scratch budget, at least one however deep the trie is
+  constexpr int group_size       = locate_group_size;
+  constexpr int groups_per_block = block_size / group_size;
+  auto const num_rows            = input.val_view.size();
   auto const scratch_per_block =
-    static_cast<std::size_t>(block_size) * trie.depth * sizeof(slot_result);
-  auto const scratch_blocks = std::max(std::size_t{1},
-                                       std::min(static_cast<std::size_t>(max_global_scratch_blocks),
-                                                max_global_scratch_bytes / scratch_per_block));
+    static_cast<std::size_t>(groups_per_block) * (trie.parents.size() - 1) * sizeof(slot_result);
+  bool const shared_scratch = scratch_per_block <= max_shared_scratch_bytes;
+  auto const row_blocks =
+    static_cast<std::size_t>(cudf::detail::div_rounding_up_safe(num_rows, groups_per_block));
+  // Blocks that fit in the scratch budget, at least one however many parents there are
   auto const num_blocks =
-    use_local_scratch ? grid.num_blocks
-                      : std::min(grid.num_blocks, static_cast<thread_index_type>(scratch_blocks));
-  auto const scratch_size =
-    use_local_scratch ? 0 : static_cast<std::size_t>(num_blocks) * block_size * trie.depth;
-  cuda::device_buffer<slot_result> d_scratch(stream, temp_mr, scratch_size, cuda::no_init);
+    shared_scratch
+      ? row_blocks
+      : std::min(row_blocks,
+                 std::max(std::size_t{1}, max_global_scratch_bytes / scratch_per_block));
+  cuda::device_buffer<slot_result> d_scratch(
+    stream,
+    temp_mr,
+    shared_scratch ? 0 : num_blocks * scratch_per_block / sizeof(slot_result),
+    cuda::no_init);
 
-  // Room for the trie arrays in shared memory, kept within the default per-block limit so that the
-  // launch needs no opt-in; a trie too large for it is read from global memory instead
-  auto const trie_bytes = sizeof(size_type) * (trie.slot_steps.size() + trie.slot_depth.size() +
-                                               trie.path_offsets.size() + trie.path_indices.size());
-  bool const stage_trie = trie_bytes <= max_shared_trie_bytes;
-  auto const launch     = [&](auto use_local) {
-    // Reserving any shared memory otherwise lets the driver shrink L1, which the metadata lookups
-    // depend on; at many paths that costs more than staging the trie saves
-    CUDF_CUDA_TRY(cudaFuncSetAttribute(locate_variant_field_trie_kernel<decltype(use_local)::value>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxL1));
-    locate_variant_field_trie_kernel<decltype(use_local)::value>
-      <<<num_blocks, block_size, stage_trie ? trie_bytes : 0, stream.get()>>>(input.metadata(),
-                                                                              input.values(),
-                                                                              trie.step_offsets,
-                                                                              trie.step_chars,
-                                                                              trie.slot_steps,
-                                                                              trie.slot_depth,
-                                                                              trie.path_offsets,
-                                                                              trie.path_indices,
-                                                                              input.row_valid(),
-                                                                              stage_trie,
-                                                                              d_sizes,
-                                                                              d_src_offsets,
-                                                                              d_null_masks,
-                                                                              d_statuses,
-                                                                              d_scratch,
-                                                                              unknown_type_mask);
+  auto const launch = [&](auto shared) {
+    constexpr bool use_shared = decltype(shared)::value;
+    locate_variant_paths_kernel<group_size, use_shared><<<static_cast<unsigned>(num_blocks),
+                                                          block_size,
+                                                          use_shared ? scratch_per_block : 0,
+                                                          stream.get()>>>(input.metadata(),
+                                                                          input.values(),
+                                                                          trie,
+                                                                          input.row_valid(),
+                                                                          num_paths,
+                                                                          d_sizes,
+                                                                          d_src_offsets,
+                                                                          d_null_masks,
+                                                                          d_statuses,
+                                                                          d_scratch.data(),
+                                                                          unknown_type_mask);
   };
-  if (use_local_scratch) {
+  if (shared_scratch) {
     launch(cuda::std::true_type{});
   } else {
     launch(cuda::std::false_type{});
@@ -2456,6 +2755,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
   // Resolve the whole trie per row and compute the output sizes
   locate_variant_paths(input,
                        staged_trie.get(d_staged),
+                       num_paths,
                        d_sizes,
                        d_src_offsets,
                        d_null_masks,
@@ -2867,11 +3167,13 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   auto const d_targets      = staging_buffer::get(d_staged, targets_slice);
   auto const d_source_types = staging_buffer::get(d_staged, sources_slice);
 
+  // The decode writes every word of the null masks, so the walk leaves them alone
   locate_variant_paths(input,
                        staged_trie.get(d_staged),
+                       num_paths,
                        d_sizes,
                        d_src_offsets,
-                       d_null_masks,
+                       {},
                        d_statuses,
                        options.unknown_type_mask,
                        stream,

@@ -36,28 +36,29 @@ namespace cudf::io::parquet::experimental::detail {
 /**
  * @brief A set of VARIANT paths merged into a prefix tree, flattened for a device walk.
  *
- * Slots are the walk's units of work: slot `k` starts from the value its parent slot located, or
- * from the whole value blob when `slot_depth[k]` is 0, and applies the steps
- * `steps[slot_steps[k] : slot_steps[k + 1]]`. Only branch points and path ends get a slot; a prefix
- * with a single continuation is folded into its descendant's step range, so `$.user.addr.zip` is
- * one slot of three steps.
+ * Every tree node is a value a row may hold: the root is the whole value blob, and every other
+ * node is one step (an edge) from its parent. A node with children is a *parent*; parents are
+ * numbered in breadth-first order, the root being parent 0, so a walk that visits parents in
+ * index order has located each parent before it visits it.
  *
- * Slots are in depth-first pre-order, so a walk can keep one located value per depth rather than
- * one per slot.
+ * The edges of parent `p` are `[parent_edges[p], parent_edges[p + 1])`, its object-key edges
+ * first (`parent_key_edges[p]` of them) and then its array-index edges, so that one pass over an
+ * object's fields can resolve all of its key children at once.
  *
- * `path_offsets` and `path_indices` invert the path-to-slot mapping in CSR form: slot `k`'s value
+ * `edge_child[e]` is the parent index of edge `e`'s node, or -1 if no path continues past it.
+ * `path_offsets` and `path_indices` invert the path-to-node mapping in CSR form: edge `e`'s value
  * is the output of the input paths at indices
- * `path_indices[path_offsets[k] : path_offsets[k + 1]]`, which is empty for a slot that only
+ * `path_indices[path_offsets[e] : path_offsets[e + 1]]`, which is empty for a node that only
  * exists as a shared prefix.
  */
 struct variant_path_trie {
-  std::vector<std::string> steps;     ///< Step tokens of every slot, concatenated in slot order
-  std::vector<size_type> slot_steps;  ///< Size `num_slots + 1`; each slot's range in `steps`
+  std::vector<std::string> edge_steps;      ///< Step token of each edge: a key, or "[<N>]"
+  std::vector<size_type> edge_child;        ///< Parent index of each edge's node, or -1
+  std::vector<size_type> parent_edges;      ///< Size `num_parents + 1`; each parent's edge range
+  std::vector<size_type> parent_key_edges;  ///< Number of key edges of each parent
 
-  std::vector<size_type> slot_depth;  ///< Depth of each slot; 0 starts from the value blob
-
-  std::vector<size_type> path_offsets;  ///< Size `num_slots + 1`; CSR offsets into `path_indices`
-  std::vector<size_type> path_indices;  ///< Indices of the input paths that each slot outputs
+  std::vector<size_type> path_offsets;  ///< Size `num_edges + 1`; CSR offsets into `path_indices`
+  std::vector<size_type> path_indices;  ///< Indices of the input paths that each edge outputs
 };
 
 /**

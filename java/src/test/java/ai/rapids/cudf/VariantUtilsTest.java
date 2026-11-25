@@ -3702,4 +3702,34 @@ public class VariantUtilsTest extends CudfTestBase {
       }
     }
   }
+
+  @Test
+  void typedMultiFieldLooksUpObjectKeysAsSpark() {
+    // Below 32 fields Spark scans an object's slots in order: a field id outside the dictionary
+    // that is read before the key is found, or anywhere when the key is absent, is malformed, and
+    // unsorted ids still find the key. These are the #25454 probe bytes: dictionary ids 0 and 1
+    // are "aa" and "id", and the two fields hold INT8 7 and 8
+    List<Byte> meta = bytes(1, 2, 0, 2, 4, 'a', 'a', 'i', 'd');
+    String[] paths = {"$.z", "$.id"};
+    DType[] types = {DType.INT64, DType.INT64};
+    boolean[] anyWidth = {true, true};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             variant(meta, bytes(2, 2, 127, 1, 0, 2, 4, 12, 7, 12, 8)),
+             variant(meta, bytes(2, 2, 0, 1, 0, 2, 4, 12, 7, 12, 8)),
+             variant(meta, bytes(2, 2, 1, 0, 0, 2, 4, 12, 7, 12, 8)));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(variant, paths, types, anyWidth, 0, true));
+         ColumnVector zStatus = statuses(VariantOperationStatus.MALFORMED_VARIANT,
+             VariantOperationStatus.MISSING_PATH, VariantOperationStatus.MISSING_PATH);
+         ColumnVector idStatus = statuses(VariantOperationStatus.MALFORMED_VARIANT,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS);
+         ColumnVector idValue = ColumnVector.fromBoxedLongs(null, 8L, 7L)) {
+      assertStatusColumnsAreEqual(zStatus, got.get(0).getStatus());
+      assertStatusColumnsAreEqual(idStatus, got.get(1).getStatus());
+      assertColumnsAreEqual(idValue, got.get(1).getValue());
+      assertEquals(1, got.get(0).getStatusCount(VariantOperationStatus.MALFORMED_VARIANT));
+      assertTypedMatchesStaged(variant, paths, types, anyWidth);
+    }
+  }
 }
