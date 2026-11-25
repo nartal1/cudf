@@ -15,6 +15,8 @@
 
 #include <cuda/stream>
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -249,6 +251,83 @@ namespace io::parquet::experimental {
   std::span<std::string_view const> paths,
   std::span<data_type const> desired_types,
   std::span<mutable_column_view const> statuses = {},
+  cuda::stream_ref stream                       = cudf::get_default_stream(),
+  cudf::memory_resources mr                     = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Options for `extract_typed_variant_fields`.
+ */
+struct extract_variant_fields_options {
+  /**
+   * @brief Empty, or one flag per path. A set flag decodes that path as `cast_variant_integer`
+   * does, accepting every VARIANT integer width; its desired type must then be a signed integer.
+   */
+  std::vector<bool> any_width_integer{};
+  /**
+   * @brief Primitive type IDs (`variant_primitive_type` values, or any other 6-bit ID) that a
+   * path may not step through. Bit `i` set means a path step, that is any step but the last,
+   * taken from a primitive value with type ID `i` gives `variant_operation_status::UNKNOWN_TYPE`
+   * instead of `MISSING_PATH`. The final value of a path is not checked.
+   */
+  uint64_t unknown_type_mask{0};
+  /// Whether to return each path's per-row final status
+  bool return_statuses{false};
+};
+
+/**
+ * @brief Result of `extract_typed_variant_fields`.
+ */
+struct extracted_variant_fields {
+  /// One typed column per path, in the order the paths were given
+  std::unique_ptr<table> columns;
+  /**
+   * @brief One non-nullable `UINT8` column of final `variant_operation_status` values per path
+   * when `extract_variant_fields_options::return_statuses` is set, else empty
+   */
+  std::vector<std::unique_ptr<column>> statuses;
+  /**
+   * @brief For each path, the number of rows with each final status, indexed by the status
+   * value. A row is valid exactly when its status is `SUCCESS`, so a path's null count is its row
+   * count minus its `SUCCESS` count
+   */
+  std::vector<std::array<size_type, num_variant_operation_statuses>> status_counts;
+};
+
+/**
+ * @brief Extract several nested fields by path and decode each into a typed column in one pass,
+ * returning each path's status counts.
+ *
+ * Each output column and status equals what `get_variant_fields` followed by `cast_variant` on
+ * that path's raw bytes gives (or `cast_variant_integer`, for a path whose
+ * `any_width_integer` flag is set), with the status of `get_variant_fields` passed to the cast.
+ * The raw bytes are never materialized: the located values are decoded in place, all paths at
+ * once, and strings are copied straight from the VARIANT values into the output. The per-path
+ * status counts and null counts come back with a single synchronization.
+ *
+ * Temporary memory grows as 9 bytes per (path, row) pair (8 when statuses are returned), alongside
+ * the outputs.
+ *
+ * @param variant_column Struct column (VARIANT materialization)
+ * @param paths JSONPath-like path strings (see `get_variant_field` for syntax); duplicate and
+ *              overlapping paths are allowed
+ * @param desired_types Target type of each path's output column; parallels `paths` (see
+ *                      `cast_variant` for the supported types)
+ * @param options Per-path integer decoding, the unknown type IDs, and whether to return statuses
+ * @param stream CUDA stream
+ * @param mr Memory resources used for the returned columns and temporary allocations
+ * @return The typed columns, optional statuses and the status counts of every path
+ *
+ * @throws std::invalid_argument if any path is empty or malformed, if `paths` and `desired_types`
+ *         differ in size, if a desired type is unsupported, or if `options.any_width_integer` is
+ *         neither empty nor one flag per path or sets a flag for a type that is not a signed
+ *         integer
+ * @throws std::overflow_error if a string path's total bytes exceed the `size_type` limit
+ */
+[[nodiscard]] extracted_variant_fields extract_typed_variant_fields(
+  column_view const& variant_column,
+  std::span<std::string_view const> paths,
+  std::span<data_type const> desired_types,
+  extract_variant_fields_options const& options = {},
   cuda::stream_ref stream                       = cudf::get_default_stream(),
   cudf::memory_resources mr                     = cudf::get_current_device_resource_ref());
 

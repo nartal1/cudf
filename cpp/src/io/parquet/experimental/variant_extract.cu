@@ -14,6 +14,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -32,6 +33,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -62,6 +64,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -538,6 +541,16 @@ __device__ bool is_variant_null(device_span<uint8_t const> enc)
          variant_value_header(vm) == static_cast<uint8_t>(primitive_type::NULLVAL);
 }
 
+// Whether `enc` is a primitive whose type ID has its bit set in `unknown_type_mask`. Type IDs are
+// 6 bits, so every ID, recognized or not, has a bit in the 64-bit mask
+__device__ bool is_masked_primitive(device_span<uint8_t const> enc, uint64_t unknown_type_mask)
+{
+  if (unknown_type_mask == 0 || enc.empty() || decode_basic_type(enc[0]) != basic_type::PRIMITIVE) {
+    return false;
+  }
+  return ((unknown_type_mask >> variant_value_header(enc[0])) & 1) != 0;
+}
+
 // The fixed-width signed integers a VARIANT value can be cast to: INT{8,16,32,64}.  Matches the
 // exact width types (not e.g. __int128) since those are the only variant primitive int headers.
 template <typename T>
@@ -672,14 +685,20 @@ struct path_steps {
 //   - "<name>"  -> descend into an object by dictionary key, or
 //   - "[<N>]"   -> descend into an array by zero-based integer index.
 // The step kind is inferred from the first byte (`'['` means index).
+//
+// A step taken from a primitive whose type ID is set in `unknown_type_mask` fails with
+// `UNKNOWN_TYPE` rather than `MISSING_PATH`, so that a caller can tell a path that is absent from
+// one that runs through a value it cannot interpret. The final value is not checked.
 __device__ cuda::std::pair<device_span<uint8_t const>, op_status> resolve_path(
   device_span<uint8_t const> meta,
   device_span<uint8_t const> val,
   path_steps path,
-  cuda::std::optional<cuda::std::pair<metadata_dictionary, op_status>>& dict)
+  cuda::std::optional<cuda::std::pair<metadata_dictionary, op_status>>& dict,
+  uint64_t unknown_type_mask)
 {
   device_span<uint8_t const> sub_val = val;
   for (size_type i = 0; i < path.size(); ++i) {
+    if (is_masked_primitive(sub_val, unknown_type_mask)) { return {{}, op_status::UNKNOWN_TYPE}; }
     auto const step = path[i];
     if (step.size_bytes() >= 1 && step.data()[0] == '[') {
       auto const index = parse_index_step(step);
@@ -695,8 +714,11 @@ __device__ cuda::std::pair<device_span<uint8_t const>, op_status> resolve_path(
       sub_val = span;
     }
 
-    // VARIANT null before the end of the path is missing_path per spec.
-    if (i + 1 < path.size() && is_variant_null(sub_val)) { return {{}, op_status::MISSING_PATH}; }
+    if (i + 1 < path.size()) {
+      if (is_masked_primitive(sub_val, unknown_type_mask)) { return {{}, op_status::UNKNOWN_TYPE}; }
+      // VARIANT null before the end of the path is missing_path per spec.
+      if (is_variant_null(sub_val)) { return {{}, op_status::MISSING_PATH}; }
+    }
     // A zero-length resolved value is not decodable; the value-only path drops the row.
     if (sub_val.empty()) { return {{}, op_status::MALFORMED_VARIANT}; }
   }
@@ -1049,7 +1071,8 @@ CUDF_HOST_DEVICE constexpr int64_t flat_index(size_type path, size_type row, siz
  *
  * Path `p`'s size and source offset for each row go to `d_sizes[p * num_rows + row]` and
  * `d_src_offsets`; null and unresolved rows get size 0 and are cleared in `d_null_masks[p]`.
- * `d_statuses`, when not empty, receives each path's per-row status.
+ * `d_statuses`, when not empty, receives each path's per-row status. `unknown_type_mask` is passed
+ * to `resolve_path`.
  *
  * @tparam UseLocalScratch Keep the per-depth values in local memory rather than `d_scratch`
  */
@@ -1069,7 +1092,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void locate_variant_field_trie_kernel(
   device_span<size_type> d_src_offsets,
   device_span<bitmask_type* const> d_null_masks,
   device_span<op_status* const> d_statuses,  // empty when no status was requested
-  device_span<slot_result> d_scratch)
+  device_span<slot_result> d_scratch,
+  uint64_t unknown_type_mask)
 {
   auto const num_rows  = values.size();
   auto const num_slots = static_cast<size_type>(slot_depth.size());
@@ -1143,7 +1167,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void locate_variant_field_trie_kernel(
                        path_steps{step_offsets.data() + slot_steps[slot],
                                   step_chars,
                                   slot_steps[slot + 1] - slot_steps[slot]},
-                       dict);
+                       dict,
+                       unknown_type_mask);
         result = make_slot_result(field, val.data(), status);
       }
 
@@ -1299,7 +1324,7 @@ CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_any_width_integer_ke
   }
 }
 
-constexpr int num_variant_statuses = static_cast<int>(op_status::INVALID_CONVERSION) + 1;
+constexpr int num_variant_statuses = num_variant_operation_statuses;
 
 // Each thread of `count_variant_statuses_kernel` counts this many rows on average, so that most
 // of the counting happens in registers rather than in the block reductions
@@ -1780,6 +1805,518 @@ class staging_buffer {
   std::size_t size_ = 0;
 };
 
+void validate_variant_column(column_view const& variant_column)
+{
+  CUDF_EXPECTS(variant_column.type().id() == type_id::STRUCT,
+               "VARIANT column must be struct type",
+               std::invalid_argument);
+  CUDF_EXPECTS(variant_column.num_children() >= 2,
+               "VARIANT struct must have at least two children",
+               std::invalid_argument);
+  validate_variant_child(variant_column.child(0));
+  validate_variant_child(variant_column.child(1));
+}
+
+// A variant column's metadata and value children as the device reads them, resolved with respect to
+// any slice of the parent struct, and its row validity copied so that it is indexable by row
+struct variant_device_input {
+  column_view meta_view;
+  column_view val_view;
+  std::unique_ptr<column_device_view, std::function<void(column_device_view*)>> meta_device_view;
+  std::unique_ptr<column_device_view, std::function<void(column_device_view*)>> val_device_view;
+  cuda::device_buffer<bitmask_type> row_mask;
+
+  variant_device_input(column_view const& variant_column,
+                       cuda::stream_ref stream,
+                       rmm::device_async_resource_ref temp_mr)
+    : meta_view{structs_column_view{variant_column}.get_sliced_child(0, stream)},
+      val_view{structs_column_view{variant_column}.get_sliced_child(1, stream)},
+      meta_device_view{column_device_view::create(meta_view, stream)},
+      val_device_view{column_device_view::create(val_view, stream)},
+      row_mask{variant_column.nullable()
+                 ? cudf::detail::copy_bitmask(variant_column, stream, temp_mr)
+                 : cudf::detail::create_null_mask(0, mask_state::UNALLOCATED, stream, temp_mr)}
+  {
+  }
+
+  [[nodiscard]] cudf::lists_column_device_view metadata() const
+  {
+    return cudf::lists_column_device_view{*meta_device_view};
+  }
+  [[nodiscard]] cudf::lists_column_device_view values() const
+  {
+    return cudf::lists_column_device_view{*val_device_view};
+  }
+  [[nodiscard]] bitmask_type const* row_valid() const { return row_mask.data(); }
+};
+
+// The trie arrays the walk reads, once uploaded
+struct device_trie {
+  device_span<size_type const> step_offsets;
+  char const* step_chars;
+  device_span<size_type const> slot_steps;
+  device_span<size_type const> slot_depth;
+  device_span<size_type const> path_offsets;
+  device_span<size_type const> path_indices;
+  size_type depth;  // One more than the deepest slot's depth
+};
+
+// Adds a trie's arrays to a staging buffer, keeping the flattened step strings alive until the
+// upload, and finds them in the uploaded buffer
+class trie_staging {
+ public:
+  trie_staging(detail::variant_path_trie const& trie, staging_buffer& staging)
+    : step_offsets_(trie.steps.size() + 1, 0),
+      depth_{1 + *std::max_element(trie.slot_depth.begin(), trie.slot_depth.end())}
+  {
+    auto const step_sizes = trie.steps | std::views::transform([](std::string const& step) {
+                              return static_cast<size_type>(step.size());
+                            });
+    std::inclusive_scan(step_sizes.begin(), step_sizes.end(), step_offsets_.begin() + 1);
+    step_chars_.reserve(step_offsets_.back());
+    for (auto const& step : trie.steps) {
+      step_chars_.insert(step_chars_.end(), step.begin(), step.end());
+    }
+    slot_steps_   = staging.add(trie.slot_steps);
+    slot_depth_   = staging.add(trie.slot_depth);
+    path_offsets_ = staging.add(trie.path_offsets);
+    path_indices_ = staging.add(trie.path_indices);
+    steps_        = staging.add(step_offsets_);
+    chars_        = staging.add(step_chars_);
+  }
+
+  [[nodiscard]] device_trie get(rmm::device_uvector<std::byte> const& d_staged) const
+  {
+    return {staging_buffer::get(d_staged, steps_),
+            staging_buffer::get(d_staged, chars_).data(),
+            staging_buffer::get(d_staged, slot_steps_),
+            staging_buffer::get(d_staged, slot_depth_),
+            staging_buffer::get(d_staged, path_offsets_),
+            staging_buffer::get(d_staged, path_indices_),
+            depth_};
+  }
+
+ private:
+  std::vector<size_type> step_offsets_;
+  std::vector<char> step_chars_;
+  size_type depth_;
+  staging_buffer::slice<size_type> slot_steps_{};
+  staging_buffer::slice<size_type> slot_depth_{};
+  staging_buffer::slice<size_type> path_offsets_{};
+  staging_buffer::slice<size_type> path_indices_{};
+  staging_buffer::slice<size_type> steps_{};
+  staging_buffer::slice<char> chars_{};
+};
+
+/**
+ * @brief Resolves every path of `trie` in every row with `locate_variant_field_trie_kernel`.
+ *
+ * Path `p`'s located size and source offset for each row go to `d_sizes[p * num_rows + row]` and
+ * `d_src_offsets`; unresolved rows are cleared in `d_null_masks[p]`, and `d_statuses`, when not
+ * empty, receives each path's per-row status.
+ */
+void locate_variant_paths(variant_device_input const& input,
+                          device_trie const& trie,
+                          device_span<size_type> d_sizes,
+                          device_span<size_type> d_src_offsets,
+                          device_span<bitmask_type* const> d_null_masks,
+                          device_span<op_status* const> d_statuses,
+                          uint64_t unknown_type_mask,
+                          cuda::stream_ref stream,
+                          rmm::device_async_resource_ref temp_mr)
+{
+  auto const num_rows = input.val_view.size();
+  // The walk keeps one located value per trie level, so only a pathologically deep trie needs
+  // scratch outside the thread
+  bool const use_local_scratch = trie.depth <= max_local_trie_depth;
+  auto const grid              = cudf::detail::grid_1d{num_rows, block_size};
+  // Blocks that fit in the scratch budget, at least one however deep the trie is
+  auto const scratch_per_block =
+    static_cast<std::size_t>(block_size) * trie.depth * sizeof(slot_result);
+  auto const scratch_blocks = std::max(std::size_t{1},
+                                       std::min(static_cast<std::size_t>(max_global_scratch_blocks),
+                                                max_global_scratch_bytes / scratch_per_block));
+  auto const num_blocks =
+    use_local_scratch ? grid.num_blocks
+                      : std::min(grid.num_blocks, static_cast<thread_index_type>(scratch_blocks));
+  auto const scratch_size =
+    use_local_scratch ? 0 : static_cast<std::size_t>(num_blocks) * block_size * trie.depth;
+  cuda::device_buffer<slot_result> d_scratch(stream, temp_mr, scratch_size, cuda::no_init);
+
+  // Room for the trie arrays in shared memory, kept within the default per-block limit so that the
+  // launch needs no opt-in; a trie too large for it is read from global memory instead
+  auto const trie_bytes = sizeof(size_type) * (trie.slot_steps.size() + trie.slot_depth.size() +
+                                               trie.path_offsets.size() + trie.path_indices.size());
+  bool const stage_trie = trie_bytes <= max_shared_trie_bytes;
+  auto const launch     = [&](auto use_local) {
+    // Reserving any shared memory otherwise lets the driver shrink L1, which the metadata lookups
+    // depend on; at many paths that costs more than staging the trie saves
+    CUDF_CUDA_TRY(cudaFuncSetAttribute(locate_variant_field_trie_kernel<decltype(use_local)::value>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxL1));
+    locate_variant_field_trie_kernel<decltype(use_local)::value>
+      <<<num_blocks, block_size, stage_trie ? trie_bytes : 0, stream.get()>>>(input.metadata(),
+                                                                              input.values(),
+                                                                              trie.step_offsets,
+                                                                              trie.step_chars,
+                                                                              trie.slot_steps,
+                                                                              trie.slot_depth,
+                                                                              trie.path_offsets,
+                                                                              trie.path_indices,
+                                                                              input.row_valid(),
+                                                                              stage_trie,
+                                                                              d_sizes,
+                                                                              d_src_offsets,
+                                                                              d_null_masks,
+                                                                              d_statuses,
+                                                                              d_scratch,
+                                                                              unknown_type_mask);
+  };
+  if (use_local_scratch) {
+    launch(cuda::std::true_type{});
+  } else {
+    launch(cuda::std::false_type{});
+  }
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+/**
+ * @brief How the fused decode turns one path's located values into its output: the target type,
+ * and for the integer targets whether every encoded width is accepted.
+ */
+enum class decode_kind : int32_t {
+  STRING,
+  INT8,
+  INT16,
+  INT32,
+  INT64,
+  ANY_WIDTH_INT8,
+  ANY_WIDTH_INT16,
+  ANY_WIDTH_INT32,
+  ANY_WIDTH_INT64,
+  FLOAT32,
+  FLOAT64,
+  TIMESTAMP_US,
+  TIMESTAMP_NS,
+  BOOL8,
+  DECIMAL32,
+  DECIMAL64,
+  DECIMAL128,
+};
+
+decode_kind decode_kind_of(data_type type, bool any_width_integer)
+{
+  validate_cast_type(type);
+  auto const id = type.id();
+  if (any_width_integer) {
+    switch (id) {
+      case type_id::INT8: return decode_kind::ANY_WIDTH_INT8;
+      case type_id::INT16: return decode_kind::ANY_WIDTH_INT16;
+      case type_id::INT32: return decode_kind::ANY_WIDTH_INT32;
+      case type_id::INT64: return decode_kind::ANY_WIDTH_INT64;
+      default:
+        CUDF_FAIL("any-width integer decoding needs a signed integer type, found " +
+                    cudf::type_to_name(type),
+                  std::invalid_argument);
+    }
+  }
+  switch (id) {
+    case type_id::STRING: return decode_kind::STRING;
+    case type_id::INT8: return decode_kind::INT8;
+    case type_id::INT16: return decode_kind::INT16;
+    case type_id::INT32: return decode_kind::INT32;
+    case type_id::INT64: return decode_kind::INT64;
+    case type_id::FLOAT32: return decode_kind::FLOAT32;
+    case type_id::FLOAT64: return decode_kind::FLOAT64;
+    case type_id::TIMESTAMP_MICROSECONDS: return decode_kind::TIMESTAMP_US;
+    case type_id::TIMESTAMP_NANOSECONDS: return decode_kind::TIMESTAMP_NS;
+    case type_id::BOOL8: return decode_kind::BOOL8;
+    case type_id::DECIMAL32: return decode_kind::DECIMAL32;
+    case type_id::DECIMAL64: return decode_kind::DECIMAL64;
+    default: return decode_kind::DECIMAL128;
+  }
+}
+
+// One path's output as the fused decode writes it
+struct path_decode_target {
+  void* data;  // The typed output; unused for strings, whose payloads are copied afterwards
+  decode_kind kind;
+  int32_t scale;  // The decimal scale; unused otherwise
+};
+
+// Per-path counters the fused decode accumulates: one per status, then the string bytes
+constexpr int path_counters        = num_variant_statuses + 1;
+constexpr int string_bytes_counter = num_variant_statuses;
+
+// Each thread of the fused decode handles about this many rows of a path, so that each block's
+// reduction of its counters is amortized over many rows
+constexpr int decode_rows_per_thread = 16;
+
+// Decodes `val` into element `row` of a fixed-width output, as `cast_variant_primitive_kernel` does
+template <variant_fixed_width T>
+__device__ op_status decode_fixed_width_row(device_span<uint8_t const> val,
+                                            void* data,
+                                            size_type row)
+{
+  auto const decoded         = decode_primitive<T>(val);
+  static_cast<T*>(data)[row] = decoded.value_or(T{});
+  return decoded.has_value() ? op_status::SUCCESS : cast_status_for_primitive<T>(val);
+}
+
+// Decodes `val` as `cast_variant_any_width_integer_kernel` does
+template <variant_int T>
+__device__ op_status decode_any_width_row(device_span<uint8_t const> val, void* data, size_type row)
+{
+  auto const decoded = decode_any_width_integer(val);
+  if (decoded.has_value() && cuda::std::in_range<T>(*decoded)) {
+    static_cast<T*>(data)[row] = static_cast<T>(*decoded);
+    return op_status::SUCCESS;
+  }
+  static_cast<T*>(data)[row] = T{};
+  return decoded.has_value() ? op_status::OVERFLOW : cast_status_for_any_width_integer(val);
+}
+
+// Decodes `val` as `cast_variant_decimal_kernel` does
+template <typename Rep>
+__device__ op_status
+decode_decimal_row(device_span<uint8_t const> val, void* data, size_type row, int scale)
+{
+  auto const [value, status]   = decode_decimal<Rep>(val, scale);
+  static_cast<Rep*>(data)[row] = status == op_status::SUCCESS ? value : Rep{};
+  return status;
+}
+
+// Decodes `val` as `cast_variant_fn` does for `BOOL8`
+__device__ op_status decode_bool_row(device_span<uint8_t const> val, void* data, size_type row)
+{
+  auto const decoded            = decode_bool(val);
+  static_cast<bool*>(data)[row] = decoded.value_or(false);
+  return decoded.has_value() ? op_status::SUCCESS : cast_status_for_bool(val);
+}
+
+// Decodes the located value of a fixed-width path's row whose walk status is `SUCCESS`
+__device__ op_status decode_located_row(path_decode_target const& target,
+                                        device_span<uint8_t const> val,
+                                        size_type row)
+{
+  switch (target.kind) {
+    case decode_kind::INT8: return decode_fixed_width_row<int8_t>(val, target.data, row);
+    case decode_kind::INT16: return decode_fixed_width_row<int16_t>(val, target.data, row);
+    case decode_kind::INT32: return decode_fixed_width_row<int32_t>(val, target.data, row);
+    case decode_kind::INT64: return decode_fixed_width_row<int64_t>(val, target.data, row);
+    case decode_kind::ANY_WIDTH_INT8: return decode_any_width_row<int8_t>(val, target.data, row);
+    case decode_kind::ANY_WIDTH_INT16: return decode_any_width_row<int16_t>(val, target.data, row);
+    case decode_kind::ANY_WIDTH_INT32: return decode_any_width_row<int32_t>(val, target.data, row);
+    case decode_kind::ANY_WIDTH_INT64: return decode_any_width_row<int64_t>(val, target.data, row);
+    case decode_kind::FLOAT32: return decode_fixed_width_row<float>(val, target.data, row);
+    case decode_kind::FLOAT64: return decode_fixed_width_row<double>(val, target.data, row);
+    case decode_kind::TIMESTAMP_US:
+      return decode_fixed_width_row<cudf::timestamp_us>(val, target.data, row);
+    case decode_kind::TIMESTAMP_NS:
+      return decode_fixed_width_row<cudf::timestamp_ns>(val, target.data, row);
+    case decode_kind::BOOL8: return decode_bool_row(val, target.data, row);
+    case decode_kind::DECIMAL32:
+      return decode_decimal_row<int32_t>(val, target.data, row, target.scale);
+    case decode_kind::DECIMAL64:
+      return decode_decimal_row<int64_t>(val, target.data, row, target.scale);
+    default: return decode_decimal_row<__int128_t>(val, target.data, row, target.scale);
+  }
+}
+
+// Zeroes element `row` of a fixed-width output, as the casts do for every row they do not decode
+__device__ void zero_output_row(path_decode_target const& target, size_type row)
+{
+  switch (target.kind) {
+    case decode_kind::INT8:
+    case decode_kind::ANY_WIDTH_INT8:
+    case decode_kind::BOOL8: static_cast<int8_t*>(target.data)[row] = 0; break;
+    case decode_kind::INT16:
+    case decode_kind::ANY_WIDTH_INT16: static_cast<int16_t*>(target.data)[row] = 0; break;
+    case decode_kind::INT32:
+    case decode_kind::ANY_WIDTH_INT32:
+    case decode_kind::FLOAT32:
+    case decode_kind::DECIMAL32: static_cast<int32_t*>(target.data)[row] = 0; break;
+    case decode_kind::DECIMAL128: static_cast<__int128_t*>(target.data)[row] = 0; break;
+    default: static_cast<int64_t*>(target.data)[row] = 0; break;
+  }
+}
+
+/**
+ * @brief Decodes the located value of every (path, row) pair into its final status and output.
+ *
+ * Each block handles rows of one path at a time (`blockIdx.y`). It reads the status the walk left
+ * and overwrites it with the final status that `cast_variant`, or `cast_variant_integer` for an
+ * any-width target, gives the row when passed that status, so a row is valid exactly when its
+ * final status is `SUCCESS`. Each warp writes the null mask words of the rows it handles, so the
+ * masks need no initialization.
+ *
+ * A fixed-width path's values are written to its typed output. A string path's located size and
+ * source offset are replaced by the string's length (0 for a null row) and the offset of its
+ * payload within the row's value, so that a scan and the batched copy produce the strings column.
+ *
+ * `d_counts[path * path_counters + s]` accumulates the rows of each status `s`, and slot
+ * `string_bytes_counter` the total string length of a string path. The counts must start at zero.
+ */
+CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
+  cudf::lists_column_device_view values,
+  device_span<path_decode_target const> targets,
+  device_span<op_status* const> d_statuses,
+  device_span<bitmask_type* const> d_null_masks,
+  device_span<size_type> d_sizes,
+  device_span<size_type> d_src_offsets,
+  int64_t* d_counts)
+{
+  auto const num_rows  = values.size();
+  auto const num_paths = static_cast<size_type>(targets.size());
+  auto const lane      = static_cast<thread_index_type>(threadIdx.x % cudf::detail::warp_size);
+  auto const first_row = static_cast<thread_index_type>(blockIdx.x) * block_size + threadIdx.x;
+  auto const stride    = static_cast<thread_index_type>(gridDim.x) * block_size;
+
+  __shared__ int64_t block_counts[path_counters];
+
+  for (auto path = static_cast<size_type>(blockIdx.y); path < num_paths;
+       path += static_cast<size_type>(gridDim.y)) {
+    auto const target    = targets[path];
+    auto* const status   = d_statuses[path];
+    auto* const mask     = d_null_masks[path];
+    bool const is_string = target.kind == decode_kind::STRING;
+
+    if (threadIdx.x < path_counters) { block_counts[threadIdx.x] = 0; }
+    __syncthreads();
+
+    cuda::std::array<size_type, num_variant_statuses> counts{};
+    int64_t string_bytes = 0;
+    // Every lane of a warp runs the same iterations, since the warp's rows make up one mask word
+    for (auto row = first_row; row - lane < num_rows; row += stride) {
+      bool valid = false;
+      if (row < num_rows) {
+        auto const r   = static_cast<size_type>(row);
+        auto const out = flat_index(path, r, num_rows);
+        auto st        = status[r];
+        if (st == op_status::SUCCESS) {
+          auto const row_val = list_row_span(values, r);
+          auto const val     = row_val.subspan(d_src_offsets[out], d_sizes[out]);
+          if (is_string) {
+            auto const str = decode_string(val);
+            if (str.has_value()) {
+              d_sizes[out]       = static_cast<size_type>(str->size());
+              d_src_offsets[out] = static_cast<size_type>(str->data() - row_val.data());
+              string_bytes += static_cast<int64_t>(str->size());
+            } else {
+              d_sizes[out] = 0;
+              st           = cast_status_for_string(val);
+            }
+          } else {
+            st = decode_located_row(target, val, r);
+          }
+        } else if (is_string) {
+          d_sizes[out] = 0;
+        } else {
+          zero_output_row(target, r);
+        }
+        status[r] = st;
+        valid     = st == op_status::SUCCESS;
+#pragma unroll
+        for (int s = 0; s < num_variant_statuses; ++s) {
+          counts[s] += (static_cast<int>(st) == s);
+        }
+      }
+      auto const word = __ballot_sync(0xffff'ffffu, valid);
+      if (lane == 0) { mask[cudf::word_index(static_cast<size_type>(row))] = word; }
+    }
+
+    // Each warp sums its counters, and one lane per warp adds them to the block's
+#pragma unroll
+    for (int s = 0; s < path_counters; ++s) {
+      int64_t value = s < num_variant_statuses ? int64_t{counts[s]} : string_bytes;
+      for (int offset = cudf::detail::warp_size / 2; offset > 0; offset /= 2) {
+        value += __shfl_down_sync(0xffff'ffffu, value, offset);
+      }
+      if (lane == 0 && value != 0) {
+        cuda::atomic_ref<int64_t, cuda::thread_scope_block>{block_counts[s]}.fetch_add(
+          value, cuda::std::memory_order_relaxed);
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x < path_counters && block_counts[threadIdx.x] != 0) {
+      cuda::atomic_ref<int64_t, cuda::thread_scope_device>{
+        d_counts[static_cast<int64_t>(path) * path_counters + threadIdx.x]}
+        .fetch_add(block_counts[threadIdx.x], cuda::std::memory_order_relaxed);
+    }
+    // The block's counters are reset for its next path only once they have all been read
+    __syncthreads();
+  }
+}
+
+// The string paths' sizes are scanned in groups of whole paths of at most this many sizes, since a
+// scan counts its inputs in 32 bits
+constexpr int64_t max_sizes_per_scan = int64_t{1} << 30;
+
+/**
+ * @brief For each of the first `num_string_paths` paths, records where its bytes start among the
+ * bytes of its group of `paths_per_group` paths, and writes its last offset. A single thread runs
+ * it, since there are few paths.
+ */
+CUDF_KERNEL void string_path_bases_kernel(int64_t const* d_counts,
+                                          size_type num_string_paths,
+                                          size_type paths_per_group,
+                                          size_type num_rows,
+                                          size_type* const* d_offsets,
+                                          int64_t* d_bases)
+{
+  int64_t base = 0;
+  for (size_type path = 0; path < num_string_paths; ++path) {
+    if (path % paths_per_group == 0) { base = 0; }
+    auto const total = d_counts[static_cast<int64_t>(path) * path_counters + string_bytes_counter];
+    d_bases[path]    = base;
+    // A total past size_type is rejected on the host before the column is returned
+    d_offsets[path][num_rows] = static_cast<size_type>(total);
+    base += total;
+  }
+}
+
+// Writes element `i` of the scan of the string paths' sizes, which are stored one path after
+// another, as row `i % num_rows` of path `i / num_rows`'s offsets
+template <typename Index>
+struct write_string_offset_fn {
+  size_type* const* d_offsets;
+  int64_t const* d_bases;
+  cuda::fast_mod_div<Index> rows;
+
+  __device__ void operator()(Index i, int64_t value) const
+  {
+    auto const path = static_cast<Index>(i / rows);
+    auto const row  = i - path * static_cast<Index>(rows);
+    // A path past size_type is rejected on the host before the column is returned
+    d_offsets[path][row] = static_cast<size_type>(value - d_bases[path]);
+  }
+};
+
+// Scans the sizes of the string paths into each path's offsets, one scan per group of
+// `paths_per_group` paths (a single scan unless the paths are huge)
+template <typename Index>
+void scan_string_offsets(device_span<size_type const> d_sizes,
+                         size_type num_rows,
+                         size_type paths_per_group,
+                         size_type* const* d_offsets,
+                         int64_t const* d_bases,
+                         cuda::stream_ref stream,
+                         rmm::device_async_resource_ref temp_mr)
+{
+  auto const group_sizes = static_cast<int64_t>(paths_per_group) * num_rows;
+  for (int64_t first = 0; first < static_cast<int64_t>(d_sizes.size()); first += group_sizes) {
+    auto const count = std::min(group_sizes, static_cast<int64_t>(d_sizes.size()) - first);
+    auto const out   = cuda::make_tabulate_output_iterator(
+      write_string_offset_fn<Index>{d_offsets, d_bases, cuda::fast_mod_div<Index>{num_rows}},
+      static_cast<Index>(first));
+    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+                           d_sizes.begin() + first,
+                           d_sizes.begin() + first + count,
+                           out,
+                           int64_t{0});
+  }
+}
+
 }  // namespace
 
 namespace detail {
@@ -1793,15 +2330,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
   auto const mr      = resources.get_output_mr();
   auto const temp_mr = resources.get_temporary_mr();
 
-  // Validate the variant column
-  CUDF_EXPECTS(variant_column.type().id() == type_id::STRUCT,
-               "VARIANT column must be struct type",
-               std::invalid_argument);
-  CUDF_EXPECTS(variant_column.num_children() >= 2,
-               "VARIANT struct must have at least two children",
-               std::invalid_argument);
-  validate_variant_child(variant_column.child(0));
-  validate_variant_child(variant_column.child(1));
+  validate_variant_column(variant_column);
 
   auto const num_paths = static_cast<size_type>(paths.size());
   auto const num_rows  = variant_column.size();
@@ -1832,22 +2361,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
     return std::make_unique<table>(std::move(output));
   }
 
-  // Resolve children with respect to any slice/offset on the parent struct
-  structs_column_view const variant_struct{variant_column};
-  auto const meta_view = variant_struct.get_sliced_child(0, stream);
-  auto const val_view  = variant_struct.get_sliced_child(1, stream);
-
-  auto meta_device_view = column_device_view::create(meta_view, stream);
-  auto val_device_view  = column_device_view::create(val_view, stream);
-  cudf::lists_column_device_view meta_lists_device_view(*meta_device_view);
-  cudf::lists_column_device_view val_lists_device_view(*val_device_view);
-
-  // Input row validity, copied so that it is indexable by row regardless of any slice offset
-  auto const row_mask =
-    variant_column.nullable()
-      ? cudf::detail::copy_bitmask(variant_column, stream, temp_mr)
-      : cudf::detail::create_null_mask(0, mask_state::UNALLOCATED, stream, temp_mr);
-  auto const* d_row_valid = reinterpret_cast<bitmask_type const*>(row_mask.data());
+  variant_device_input const input{variant_column, stream, temp_mr};
 
   // Per-path outputs are contiguous, so each path's sizes can be scanned on their own. Only each
   // path has to fit in size_type, so the (path, row) index across all of them is 64-bit
@@ -1868,16 +2382,6 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
   }
 
   // Everything the device reads from the host is staged with one copy
-  std::vector<size_type> step_offsets(trie.steps.size() + 1, 0);
-  auto const step_sizes = trie.steps | std::views::transform([](std::string const& step) {
-                            return static_cast<size_type>(step.size());
-                          });
-  std::inclusive_scan(step_sizes.begin(), step_sizes.end(), step_offsets.begin() + 1);
-  std::vector<char> step_chars;
-  step_chars.reserve(step_offsets.back());
-  for (auto const& step : trie.steps) {
-    step_chars.insert(step_chars.end(), step.begin(), step.end());
-  }
   std::vector<bitmask_type*> mask_ptrs;
   std::ranges::transform(
     null_masks, std::back_inserter(mask_ptrs), [](auto& mask) { return mask.data(); });
@@ -1892,79 +2396,25 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
   });
 
   staging_buffer staging;
-  auto const slot_steps_slice   = staging.add(trie.slot_steps);
-  auto const slot_depth_slice   = staging.add(trie.slot_depth);
-  auto const path_offsets_slice = staging.add(trie.path_offsets);
-  auto const path_indices_slice = staging.add(trie.path_indices);
-  auto const step_offsets_slice = staging.add(step_offsets);
-  auto const step_chars_slice   = staging.add(step_chars);
-  auto const masks_slice        = staging.add(mask_ptrs);
-  auto const statuses_slice     = staging.add(status_ptrs);
-  auto const offsets_slice      = staging.add(offsets_ptrs);
-  auto const d_staged           = staging.upload(stream, temp_mr);
-  auto const d_slot_steps       = staging_buffer::get(d_staged, slot_steps_slice);
-  auto const d_slot_depth       = staging_buffer::get(d_staged, slot_depth_slice);
-  auto const d_path_offsets     = staging_buffer::get(d_staged, path_offsets_slice);
-  auto const d_path_indices     = staging_buffer::get(d_staged, path_indices_slice);
-  auto const d_step_offsets     = staging_buffer::get(d_staged, step_offsets_slice);
-  auto const d_step_chars       = staging_buffer::get(d_staged, step_chars_slice);
-  auto const d_null_masks       = staging_buffer::get(d_staged, masks_slice);
-  auto const d_statuses         = staging_buffer::get(d_staged, statuses_slice);
-  auto const d_offsets          = staging_buffer::get(d_staged, offsets_slice);
+  trie_staging const staged_trie{trie, staging};
+  auto const masks_slice    = staging.add(mask_ptrs);
+  auto const statuses_slice = staging.add(status_ptrs);
+  auto const offsets_slice  = staging.add(offsets_ptrs);
+  auto const d_staged       = staging.upload(stream, temp_mr);
+  auto const d_null_masks   = staging_buffer::get(d_staged, masks_slice);
+  auto const d_statuses     = staging_buffer::get(d_staged, statuses_slice);
+  auto const d_offsets      = staging_buffer::get(d_staged, offsets_slice);
 
-  // Resolve the whole trie per row and compute the output sizes. The walk keeps one located value
-  // per trie level, so only a pathologically deep trie needs scratch outside the thread
-  auto const trie_depth = 1 + *std::max_element(trie.slot_depth.begin(), trie.slot_depth.end());
-  bool const use_local_scratch = trie_depth <= max_local_trie_depth;
-  auto const grid              = cudf::detail::grid_1d{num_rows, block_size};
-  // Blocks that fit in the scratch budget, at least one however deep the trie is
-  auto const scratch_per_block =
-    static_cast<std::size_t>(block_size) * trie_depth * sizeof(slot_result);
-  auto const scratch_blocks = std::max(std::size_t{1},
-                                       std::min(static_cast<std::size_t>(max_global_scratch_blocks),
-                                                max_global_scratch_bytes / scratch_per_block));
-  auto const num_blocks =
-    use_local_scratch ? grid.num_blocks
-                      : std::min(grid.num_blocks, static_cast<thread_index_type>(scratch_blocks));
-  auto const scratch_size =
-    use_local_scratch ? 0 : static_cast<std::size_t>(num_blocks) * block_size * trie_depth;
-  cuda::device_buffer<slot_result> d_scratch(stream, temp_mr, scratch_size, cuda::no_init);
-
-  // Room for the trie arrays in shared memory, kept within the default per-block limit so that the
-  // launch needs no opt-in; a trie too large for it is read from global memory instead
-  auto const trie_bytes = sizeof(size_type) * (d_slot_steps.size() + d_slot_depth.size() +
-                                               d_path_offsets.size() + d_path_indices.size());
-  bool const stage_trie = trie_bytes <= max_shared_trie_bytes;
-  auto const launch     = [&](auto use_local) {
-    // Reserving any shared memory otherwise lets the driver shrink L1, which the metadata lookups
-    // depend on; at many paths that costs more than staging the trie saves
-    CUDF_CUDA_TRY(cudaFuncSetAttribute(locate_variant_field_trie_kernel<decltype(use_local)::value>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxL1));
-    locate_variant_field_trie_kernel<decltype(use_local)::value>
-      <<<num_blocks, block_size, stage_trie ? trie_bytes : 0, stream.get()>>>(
-        meta_lists_device_view,
-        val_lists_device_view,
-        d_step_offsets,
-        d_step_chars.data(),
-        d_slot_steps,
-        d_slot_depth,
-        d_path_offsets,
-        d_path_indices,
-        d_row_valid,
-        stage_trie,
-        d_sizes,
-        d_src_offsets,
-        d_null_masks,
-        d_statuses,
-        d_scratch);
-  };
-  if (use_local_scratch) {
-    launch(cuda::std::true_type{});
-  } else {
-    launch(cuda::std::false_type{});
-  }
-  CUDF_CUDA_TRY(cudaGetLastError());
+  // Resolve the whole trie per row and compute the output sizes
+  locate_variant_paths(input,
+                       staged_trie.get(d_staged),
+                       d_sizes,
+                       d_src_offsets,
+                       d_null_masks,
+                       d_statuses,
+                       0,
+                       stream,
+                       temp_mr);
 
   // Byte totals and valid counts share a buffer, since each extra readback costs a synchronization
   auto d_path_counts = cudf::detail::make_zeroed_device_uvector_async<int64_t>(
@@ -2027,7 +2477,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
     auto const d_out = cudf::detail::make_device_uvector_async(h_out, stream, temp_mr);
     // 64-bit division costs the copy a few percent, so it is only paid when the index needs it
     if (num_outputs <= std::numeric_limits<size_type>::max()) {
-      copy_located_values<size_type>(val_lists_device_view,
+      copy_located_values<size_type>(input.values(),
                                      d_src_offsets,
                                      d_offsets,
                                      d_out,
@@ -2035,7 +2485,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
                                      stream,
                                      resources.as_temporary());
     } else {
-      copy_located_values<int64_t>(val_lists_device_view,
+      copy_located_values<int64_t>(input.values(),
                                    d_src_offsets,
                                    d_offsets,
                                    d_out,
@@ -2229,6 +2679,251 @@ std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
   return std::make_unique<table>(std::move(output));
 }
 
+extracted_variant_fields extract_typed_variant_fields(column_view const& variant_column,
+                                                      std::span<std::string_view const> paths,
+                                                      std::span<data_type const> desired_types,
+                                                      extract_variant_fields_options const& options,
+                                                      cuda::stream_ref stream,
+                                                      cudf::memory_resources resources)
+{
+  auto const mr      = resources.get_output_mr();
+  auto const temp_mr = resources.get_temporary_mr();
+
+  validate_variant_column(variant_column);
+  CUDF_EXPECTS(paths.size() == desired_types.size(),
+               "VARIANT paths and desired types must have the same size",
+               std::invalid_argument);
+  CUDF_EXPECTS(
+    options.any_width_integer.empty() || options.any_width_integer.size() == paths.size(),
+    "any-width integer flags must be empty or one per path",
+    std::invalid_argument);
+
+  auto const num_paths = static_cast<size_type>(paths.size());
+  auto const num_rows  = variant_column.size();
+
+  std::vector<decode_kind> kinds(num_paths);
+  for (size_type path_idx = 0; path_idx < num_paths; ++path_idx) {
+    kinds[path_idx] =
+      decode_kind_of(desired_types[path_idx],
+                     !options.any_width_integer.empty() && options.any_width_integer[path_idx]);
+  }
+
+  extracted_variant_fields result;
+  result.status_counts.resize(num_paths);
+  if (num_paths == 0) {
+    result.columns = std::make_unique<table>(std::vector<std::unique_ptr<column>>{});
+    return result;
+  }
+
+  // Validate and merge the paths even for empty input columns
+  auto trie = build_variant_path_trie(paths);
+
+  if (num_rows == 0) {
+    std::vector<std::unique_ptr<column>> output;
+    for (auto const type : desired_types) {
+      output.push_back(make_empty_column(type));
+      if (options.return_statuses) {
+        result.statuses.push_back(make_empty_column(data_type{type_id::UINT8}));
+      }
+    }
+    result.columns = std::make_unique<table>(std::move(output));
+    return result;
+  }
+
+  // The paths are handled in an order that puts the string paths first, so that their sizes and
+  // source offsets are contiguous for the scan and the copy. `order[k]` is the input path at
+  // position `k`
+  std::vector<size_type> order;
+  order.reserve(num_paths);
+  for (bool const strings : {true, false}) {
+    for (size_type path_idx = 0; path_idx < num_paths; ++path_idx) {
+      if ((kinds[path_idx] == decode_kind::STRING) == strings) { order.push_back(path_idx); }
+    }
+  }
+  auto const num_string_paths =
+    static_cast<size_type>(std::ranges::count(kinds, decode_kind::STRING));
+  std::vector<size_type> position(num_paths);
+  for (size_type k = 0; k < num_paths; ++k) {
+    position[order[k]] = k;
+  }
+  for (auto& path_idx : trie.path_indices) {
+    path_idx = position[path_idx];
+  }
+
+  variant_device_input const input{variant_column, stream, temp_mr};
+
+  auto const num_outputs = static_cast<int64_t>(num_paths) * num_rows;
+  cuda::device_buffer<size_type> d_sizes(stream, temp_mr, num_outputs, cuda::no_init);
+  cuda::device_buffer<size_type> d_src_offsets(stream, temp_mr, num_outputs, cuda::no_init);
+
+  // The outputs, in processing order. The decode writes every word of the null masks, so they are
+  // not initialized. The statuses go to returned columns or, when none are asked for, to scratch
+  std::vector<cuda::device_buffer<bitmask_type>> null_masks;
+  std::vector<rmm::device_buffer> data;
+  std::vector<std::unique_ptr<column>> offsets_columns;
+  std::vector<std::unique_ptr<column>> status_columns;
+  rmm::device_buffer status_scratch(
+    options.return_statuses ? 0 : static_cast<std::size_t>(num_outputs), stream, temp_mr);
+  std::vector<bitmask_type*> mask_ptrs;
+  std::vector<op_status*> status_ptrs;
+  std::vector<size_type*> offsets_ptrs;
+  std::vector<path_decode_target> targets;
+  for (size_type k = 0; k < num_paths; ++k) {
+    auto const path_idx = order[k];
+    auto const type     = desired_types[path_idx];
+    null_masks.push_back(cudf::create_null_mask(num_rows, mask_state::UNINITIALIZED, stream, mr));
+    mask_ptrs.push_back(null_masks.back().data());
+    if (options.return_statuses) {
+      status_columns.push_back(make_numeric_column(
+        data_type{type_id::UINT8}, num_rows, mask_state::UNALLOCATED, stream, mr));
+      status_ptrs.push_back(
+        reinterpret_cast<op_status*>(status_columns.back()->mutable_view().data<uint8_t>()));
+    } else {
+      status_ptrs.push_back(static_cast<op_status*>(status_scratch.data()) +
+                            flat_index(k, 0, num_rows));
+    }
+    if (kinds[path_idx] == decode_kind::STRING) {
+      offsets_columns.push_back(make_numeric_column(
+        data_type{type_id::INT32}, num_rows + 1, mask_state::UNALLOCATED, stream, mr));
+      offsets_ptrs.push_back(offsets_columns.back()->mutable_view().data<size_type>());
+      data.emplace_back(0, stream, mr);
+    } else {
+      data.emplace_back(static_cast<std::size_t>(num_rows) * cudf::size_of(type), stream, mr);
+    }
+    targets.push_back({data.back().data(), kinds[path_idx], type.scale()});
+  }
+
+  // Everything the device reads from the host is staged with one copy
+  staging_buffer staging;
+  trie_staging const staged_trie{trie, staging};
+  auto const masks_slice    = staging.add(mask_ptrs);
+  auto const statuses_slice = staging.add(status_ptrs);
+  auto const offsets_slice  = staging.add(offsets_ptrs);
+  auto const targets_slice  = staging.add(targets);
+  auto const d_staged       = staging.upload(stream, temp_mr);
+  auto const d_null_masks   = staging_buffer::get(d_staged, masks_slice);
+  auto const d_statuses     = staging_buffer::get(d_staged, statuses_slice);
+  auto const d_offsets      = staging_buffer::get(d_staged, offsets_slice);
+  auto const d_targets      = staging_buffer::get(d_staged, targets_slice);
+
+  locate_variant_paths(input,
+                       staged_trie.get(d_staged),
+                       d_sizes,
+                       d_src_offsets,
+                       d_null_masks,
+                       d_statuses,
+                       options.unknown_type_mask,
+                       stream,
+                       temp_mr);
+
+  // Status counts and string byte totals of every path, and the string paths' byte bases, share a
+  // buffer so that the counters come back with a single readback
+  auto const num_counters = static_cast<std::size_t>(num_paths) * path_counters;
+  auto d_counts           = cudf::detail::make_zeroed_device_uvector_async<int64_t>(
+    num_counters + num_string_paths, stream, temp_mr);
+  {
+    constexpr std::size_t max_grid_y = 65535;
+    auto const rows_per_block        = static_cast<size_type>(block_size) * decode_rows_per_thread;
+    dim3 const grid{
+      static_cast<unsigned>(cudf::detail::div_rounding_up_safe(num_rows, rows_per_block)),
+      static_cast<unsigned>(std::min(static_cast<std::size_t>(num_paths), max_grid_y))};
+    decode_located_values_kernel<<<grid, block_size, 0, stream.get()>>>(
+      input.values(), d_targets, d_statuses, d_null_masks, d_sizes, d_src_offsets, d_counts.data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+
+  auto const num_string_outputs = static_cast<int64_t>(num_string_paths) * num_rows;
+  if (num_string_paths > 0) {
+    auto* const d_bases        = d_counts.data() + num_counters;
+    auto const paths_per_group = static_cast<size_type>(
+      std::clamp<int64_t>(max_sizes_per_scan / num_rows, 1, num_string_paths));
+    string_path_bases_kernel<<<1, 1, 0, stream.get()>>>(
+      d_counts.data(), num_string_paths, paths_per_group, num_rows, d_offsets.data(), d_bases);
+    CUDF_CUDA_TRY(cudaGetLastError());
+    auto const string_sizes =
+      device_span<size_type const>{d_sizes.data(), static_cast<std::size_t>(num_string_outputs)};
+    if (num_string_outputs <= std::numeric_limits<size_type>::max()) {
+      scan_string_offsets<size_type>(
+        string_sizes, num_rows, paths_per_group, d_offsets.data(), d_bases, stream, temp_mr);
+    } else {
+      scan_string_offsets<int64_t>(
+        string_sizes, num_rows, paths_per_group, d_offsets.data(), d_bases, stream, temp_mr);
+    }
+  }
+  // The copy reads the sizes back from the offsets, so they are freed before the outputs grow
+  d_sizes.destroy();
+
+  auto const counts = cudf::detail::make_pinned_vector(
+    device_span<int64_t const>{d_counts.data(), num_counters}, stream);
+  auto const counter = [&](size_type k, int c) {
+    return counts[static_cast<std::size_t>(k) * path_counters + c];
+  };
+
+  // Allocate each string path's chars now that its total is known, and copy them in one pass
+  std::vector<rmm::device_buffer> chars;
+  if (num_string_paths > 0) {
+    auto h_out = cudf::detail::make_pinned_vector_async<uint8_t*>(num_string_paths, stream);
+    int64_t all_paths_bytes = 0;
+    for (size_type k = 0; k < num_string_paths; ++k) {
+      auto const total_bytes = counter(k, string_bytes_counter);
+      CUDF_EXPECTS(total_bytes <= std::numeric_limits<size_type>::max(),
+                   "VARIANT extracted strings exceed cudf size_type limit",
+                   std::overflow_error);
+      chars.emplace_back(static_cast<std::size_t>(total_bytes), stream, mr);
+      h_out[k] = static_cast<uint8_t*>(chars.back().data());
+      all_paths_bytes += total_bytes;
+    }
+    if (all_paths_bytes > 0) {
+      auto const d_out = cudf::detail::make_device_uvector_async(h_out, stream, temp_mr);
+      auto const string_src_offsets = device_span<size_type const>{
+        d_src_offsets.data(), static_cast<std::size_t>(num_string_outputs)};
+      auto const string_offsets = d_offsets.first(num_string_paths);
+      if (num_string_outputs <= std::numeric_limits<size_type>::max()) {
+        copy_located_values<size_type>(input.values(),
+                                       string_src_offsets,
+                                       string_offsets,
+                                       d_out,
+                                       num_rows,
+                                       stream,
+                                       resources.as_temporary());
+      } else {
+        copy_located_values<int64_t>(input.values(),
+                                     string_src_offsets,
+                                     string_offsets,
+                                     d_out,
+                                     num_rows,
+                                     stream,
+                                     resources.as_temporary());
+      }
+    }
+  }
+
+  // Assemble the outputs in the order the paths were given
+  std::vector<std::unique_ptr<column>> output(num_paths);
+  if (options.return_statuses) { result.statuses.resize(num_paths); }
+  for (size_type k = 0; k < num_paths; ++k) {
+    auto const path_idx = order[k];
+    auto& path_counts   = result.status_counts[path_idx];
+    for (int s = 0; s < num_variant_statuses; ++s) {
+      path_counts[s] = static_cast<size_type>(counter(k, s));
+    }
+    auto const null_count = num_rows - path_counts[static_cast<int>(op_status::SUCCESS)];
+    auto mask             = null_count > 0
+                              ? std::move(null_masks[k])
+                              : cudf::detail::create_null_mask(0, mask_state::UNALLOCATED, stream, mr);
+    if (k < num_string_paths) {
+      output[path_idx] = make_strings_column(
+        num_rows, std::move(offsets_columns[k]), std::move(chars[k]), null_count, std::move(mask));
+    } else {
+      output[path_idx] = std::make_unique<column>(
+        desired_types[path_idx], num_rows, std::move(data[k]), std::move(mask), null_count);
+    }
+    if (options.return_statuses) { result.statuses[path_idx] = std::move(status_columns[k]); }
+  }
+  result.columns = std::make_unique<table>(std::move(output));
+  return result;
+}
+
 std::unique_ptr<column> get_variant_type_id(column_view const& values,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr)
@@ -2357,6 +3052,18 @@ std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
 {
   CUDF_FUNC_RANGE();
   return detail::extract_variant_fields(variant_column, paths, desired_types, statuses, stream, mr);
+}
+
+extracted_variant_fields extract_typed_variant_fields(column_view const& variant_column,
+                                                      std::span<std::string_view const> paths,
+                                                      std::span<data_type const> desired_types,
+                                                      extract_variant_fields_options const& options,
+                                                      cuda::stream_ref stream,
+                                                      cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::extract_typed_variant_fields(
+    variant_column, paths, desired_types, options, stream, mr);
 }
 
 }  // namespace io::parquet::experimental

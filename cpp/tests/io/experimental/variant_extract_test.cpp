@@ -3671,6 +3671,7 @@ TEST_F(CountVariantStatusesTest, CountsEveryStatus)
 {
   auto const status = make_status_rows({ST_SUCCESS,
                                         ST_SUCCESS,
+                                        static_cast<uint8_t>(op_status::UNKNOWN_TYPE),
                                         ST_MISSING,
                                         ST_VNULL,
                                         ST_VNULL,
@@ -3678,7 +3679,7 @@ TEST_F(CountVariantStatusesTest, CountsEveryStatus)
                                         ST_ROW_NULL,
                                         ST_MALFORMED});
   auto const counts = expns::count_variant_statuses(*status, cudf::test::get_default_stream());
-  EXPECT_EQ(counts, (std::vector<cudf::size_type>{2, 1, 1, 2, 0, 1, 1, 0}));
+  EXPECT_EQ(counts, (std::vector<cudf::size_type>{2, 1, 1, 2, 0, 1, 1, 0, 1}));
 }
 
 TEST_F(CountVariantStatusesTest, MatchesGetVariantFieldStatus)
@@ -3694,7 +3695,7 @@ TEST_F(CountVariantStatusesTest, MatchesGetVariantFieldStatus)
   static_cast<void>(
     expns::get_variant_field(col, "$." + keys[0], status->mutable_view(), stream, cmr()));
   auto const counts = expns::count_variant_statuses(*status, stream);
-  EXPECT_EQ(counts, (std::vector<cudf::size_type>{1, 1, 2, 0, 0, 0, 0, 0}));
+  EXPECT_EQ(counts, (std::vector<cudf::size_type>{1, 1, 2, 0, 0, 0, 0, 0, 0}));
 }
 
 TEST_F(CountVariantStatusesTest, ManyBlocks)
@@ -3702,33 +3703,34 @@ TEST_F(CountVariantStatusesTest, ManyBlocks)
   constexpr cudf::size_type num_rows = 1'000'003;
   std::vector<uint8_t> values(num_rows);
   for (cudf::size_type i = 0; i < num_rows; ++i) {
-    values[i] = static_cast<uint8_t>(i % 8);
+    values[i] = static_cast<uint8_t>(i % expns::num_variant_operation_statuses);
   }
   auto const status = make_status_rows(values);
   auto const counts = expns::count_variant_statuses(*status, cudf::test::get_default_stream());
-  std::vector<cudf::size_type> expected(8, num_rows / 8);
-  for (cudf::size_type s = 0; s < num_rows % 8; ++s) {
+  constexpr auto num_statuses = expns::num_variant_operation_statuses;
+  std::vector<cudf::size_type> expected(num_statuses, num_rows / num_statuses);
+  for (cudf::size_type s = 0; s < num_rows % num_statuses; ++s) {
     ++expected[s];
   }
   EXPECT_EQ(counts, expected);
 
-  // A slice counts only its own rows
-  auto const sliced = cudf::slice(*status, {5, 21}).front();
+  // A slice counts only its own rows: rows 5 to 22 hold every status twice
+  auto const sliced = cudf::slice(*status, {5, 23}).front();
   EXPECT_EQ(expns::count_variant_statuses(sliced, cudf::test::get_default_stream()),
-            (std::vector<cudf::size_type>{2, 2, 2, 2, 2, 2, 2, 2}));
+            std::vector<cudf::size_type>(num_statuses, 2));
 }
 
 TEST_F(CountVariantStatusesTest, EmptyInput)
 {
   auto const status = make_status_rows({});
   EXPECT_EQ(expns::count_variant_statuses(*status, cudf::test::get_default_stream()),
-            std::vector<cudf::size_type>(8, 0));
+            std::vector<cudf::size_type>(expns::num_variant_operation_statuses, 0));
 }
 
 TEST_F(CountVariantStatusesTest, RejectsInvalidInput)
 {
   auto const stream       = cudf::test::get_default_stream();
-  auto const not_a_status = make_status_rows({ST_SUCCESS, 8});
+  auto const not_a_status = make_status_rows({ST_SUCCESS, 9});
   EXPECT_THROW(static_cast<void>(expns::count_variant_statuses(*not_a_status, stream)),
                std::invalid_argument);
 
@@ -3739,6 +3741,594 @@ TEST_F(CountVariantStatusesTest, RejectsInvalidInput)
   cudf::test::fixed_width_column_wrapper<uint8_t> nullable{{0, 1}, {true, false}};
   EXPECT_THROW(static_cast<void>(expns::count_variant_statuses(nullable, stream)),
                std::invalid_argument);
+}
+
+namespace {
+
+// A primitive blob of type `type` with `payload` bytes after its header
+std::vector<uint8_t> enc_primitive(uint8_t type_id, std::vector<uint8_t> const& payload = {})
+{
+  std::vector<uint8_t> out{make_variant_header(variant_basic_type::PRIMITIVE, type_id)};
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
+}
+
+std::vector<uint8_t> enc_fixed(variant_primitive_type type, uint64_t bits, int width)
+{
+  std::vector<uint8_t> out{make_variant_primitive(type)};
+  append_le(out, bits, width);
+  return out;
+}
+
+std::vector<uint8_t> enc_float32(float v)
+{
+  return enc_fixed(variant_primitive_type::FLOAT32, std::bit_cast<uint32_t>(v), 4);
+}
+
+std::vector<uint8_t> enc_uuid() { return enc_primitive(20, std::vector<uint8_t>(16, 0xab)); }
+
+std::vector<uint8_t> enc_binary(std::size_t size)
+{
+  std::vector<uint8_t> out{make_variant_primitive(variant_primitive_type::BINARY)};
+  append_le(out, size, 4);
+  out.insert(out.end(), size, 0x5a);
+  return out;
+}
+
+// An object of (field id, value) pairs with 1-byte ids and 4-byte offsets. The ids must be given in
+// the order of their names
+std::vector<uint8_t> enc_object(std::vector<std::pair<uint8_t, std::vector<uint8_t>>> const& fields)
+{
+  // value_header: field_offset_size - 1 = 3, field_id_size - 1 = 0, is_large = 0
+  std::vector<uint8_t> out{make_variant_header(variant_basic_type::OBJECT, 3),
+                           static_cast<uint8_t>(fields.size())};
+  for (auto const& field : fields) {
+    out.push_back(field.first);
+  }
+  uint32_t offset = 0;
+  for (auto const& field : fields) {
+    append_le(out, offset, 4);
+    offset += static_cast<uint32_t>(field.second.size());
+  }
+  append_le(out, offset, 4);
+  for (auto const& field : fields) {
+    out.insert(out.end(), field.second.begin(), field.second.end());
+  }
+  return out;
+}
+
+// An array with 4-byte offsets
+std::vector<uint8_t> enc_array(std::vector<std::vector<uint8_t>> const& elements)
+{
+  // value_header: field_offset_size - 1 = 3, is_large = 0
+  std::vector<uint8_t> out{make_variant_header(variant_basic_type::ARRAY, 3),
+                           static_cast<uint8_t>(elements.size())};
+  uint32_t offset = 0;
+  for (auto const& element : elements) {
+    append_le(out, offset, 4);
+    offset += static_cast<uint32_t>(element.size());
+  }
+  append_le(out, offset, 4);
+  for (auto const& element : elements) {
+    out.insert(out.end(), element.begin(), element.end());
+  }
+  return out;
+}
+
+// Every kind of leaf value the fused decode has to classify, for every target type
+std::vector<std::vector<uint8_t>> fused_leaf_values()
+{
+  using pt = variant_primitive_type;
+  std::string const long_text(1000, 'L');
+  return {
+    enc_null(),
+    enc_bool(true),
+    enc_bool(false),
+    enc_int8(-7),
+    enc_int8(127),
+    enc_int16(-300),
+    enc_int16(32767),
+    enc_int32(70000),
+    enc_int32(std::numeric_limits<int32_t>::min()),
+    enc_int64(int64_t{1} << 40),
+    enc_int64(std::numeric_limits<int64_t>::min()),
+    enc_int64(-5),
+    enc_float32(1.5f),
+    enc_float64(-2.25),
+    enc_decimal4(12345, 2),
+    enc_decimal8(-987654321, 4),
+    enc_decimal16((__int128_t{1} << 100) + 7, 10),
+    enc_decimal4(99, 0),
+    enc_fixed(pt::TIMESTAMP_MICROS, 1'700'000'000'000'000ull, 8),
+    enc_fixed(pt::TIMESTAMP_NTZ_MICROS, 42, 8),
+    enc_fixed(pt::TIMESTAMP_NANOS, 1'700'000'000'000'000'123ull, 8),
+    enc_fixed(pt::TIMESTAMP_NTZ_NANOS, 7, 8),
+    enc_fixed(pt::DATE, 19000, 4),
+    enc_fixed(pt::TIME_NTZ_MICROS, 1234, 8),
+    enc_short_string(""),
+    enc_short_string("x"),
+    enc_short_string(std::string(63, 's')),
+    enc_long_string(""),
+    enc_long_string("long but small"),
+    enc_long_string(long_text),
+    enc_uuid(),
+    enc_binary(3),
+    enc_primitive(25),                                // unknown type ID
+    enc_primitive(static_cast<uint8_t>(pt::INT64)),   // truncated
+    {make_variant_short_string_header(5), 'a', 'b'},  // truncated short string
+    {make_variant_primitive(pt::LONG_STRING), 0x10, 0x00, 0x00, 0x00, 'a'},  // truncated long
+                                                                             // string
+    enc_decimal4(1, 39),                                                     // scale out of range
+    enc_object({{0, enc_int8(1)}}),
+    enc_array({enc_int8(1), enc_short_string("e")}),
+  };
+}
+
+// Dictionary of the fused tests, in name order: a=0, arr=1, b=2, o=3, s=4, x=5, y=6
+std::vector<std::string> const fused_keys{"a", "arr", "b", "o", "s", "x", "y"};
+
+/**
+ * @brief Builds `num_rows` rows of mixed shapes from the leaf values: objects with leaves at
+ * several depths and in arrays, root-level primitives, empty and malformed blobs, Variant nulls
+ * and null rows.
+ */
+cudf::test::structs_column_wrapper make_fused_input(cudf::size_type num_rows)
+{
+  auto const leaves = fused_leaf_values();
+  auto const meta   = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows(num_rows);
+  std::vector<bool> valid(num_rows, true);
+  uint64_t state  = 0x9e3779b97f4a7c15ull;
+  auto const next = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<std::size_t>(state >> 33);
+  };
+  for (cudf::size_type row = 0; row < num_rows; ++row) {
+    auto const leaf = [&] { return leaves[next() % leaves.size()]; };
+    switch (next() % 16) {
+      case 0: valid[row] = false; break;
+      case 1: break;                          // empty value blob
+      case 2: val_rows[row] = leaf(); break;  // root-level primitive, string or container
+      case 3: val_rows[row] = {make_variant_header(variant_basic_type::OBJECT, 3), 0x05}; break;
+      default: {
+        // a, arr, b, o: {x, y}, s
+        auto inner = enc_object({{5, leaf()}, {6, leaf()}});
+        auto array = enc_array({leaf(), leaf(), enc_object({{5, leaf()}})});
+        std::vector<std::pair<uint8_t, std::vector<uint8_t>>> fields;
+        if (next() % 8 != 0) { fields.push_back({0, leaf()}); }
+        if (next() % 4 != 0) { fields.push_back({1, array}); }
+        fields.push_back({2, leaf()});
+        if (next() % 4 != 0) { fields.push_back({3, next() % 5 == 0 ? leaf() : inner}); }
+        fields.push_back({4, leaf()});
+        val_rows[row] = enc_object(fields);
+      }
+    }
+  }
+  return wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(num_rows, meta), val_rows, valid);
+}
+
+std::vector<std::string> const fused_paths{
+  "a", "b", "s", "o.x", "$.o.y", "arr[0]", "arr[1]", "arr[2].x", "arr[3]", "a.x", "o.x.y", "$[0]"};
+
+std::vector<std::pair<cudf::data_type, bool>> fused_targets()
+{
+  using cudf::data_type;
+  using cudf::type_id;
+  return {{data_type{type_id::STRING}, false},
+          {data_type{type_id::INT8}, false},
+          {data_type{type_id::INT16}, false},
+          {data_type{type_id::INT32}, false},
+          {data_type{type_id::INT64}, false},
+          {data_type{type_id::INT8}, true},
+          {data_type{type_id::INT16}, true},
+          {data_type{type_id::INT32}, true},
+          {data_type{type_id::INT64}, true},
+          {data_type{type_id::FLOAT32}, false},
+          {data_type{type_id::FLOAT64}, false},
+          {data_type{type_id::TIMESTAMP_MICROSECONDS}, false},
+          {data_type{type_id::TIMESTAMP_NANOSECONDS}, false},
+          {data_type{type_id::BOOL8}, false},
+          {data_type{type_id::DECIMAL32, -2}, false},
+          {data_type{type_id::DECIMAL64, 0}, false},
+          {data_type{type_id::DECIMAL64, 3}, false},
+          {data_type{type_id::DECIMAL128, -12}, false}};
+}
+
+/**
+ * @brief Checks `extract_typed_variant_fields` against `get_variant_fields` followed by
+ * `cast_variant` (or `cast_variant_integer`) with the walk's statuses, path by path: the values,
+ * the statuses, the status counts and the null counts, with and without returned statuses.
+ */
+void expect_fused_matches_reference(cudf::column_view const& variant,
+                                    std::vector<std::string> const& paths,
+                                    std::vector<cudf::data_type> const& types,
+                                    std::vector<bool> const& any_width)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::string_view> const path_views(paths.begin(), paths.end());
+
+  status_buffers status{paths.size(), variant.size()};
+  auto const raw = expns::get_variant_fields(variant, path_views, status.views, stream);
+
+  expns::extract_variant_fields_options options;
+  options.any_width_integer = any_width;
+  options.return_statuses   = true;
+  auto const got = expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
+  options.return_statuses = false;
+  auto const got_no_status =
+    expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
+
+  ASSERT_EQ(got.columns->num_columns(), static_cast<cudf::size_type>(paths.size()));
+  ASSERT_EQ(got.statuses.size(), paths.size());
+  ASSERT_EQ(got.status_counts.size(), paths.size());
+  EXPECT_TRUE(got_no_status.statuses.empty());
+
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    SCOPED_TRACE("path " + std::to_string(i) + ": " + paths[i] + " as " +
+                 cudf::type_to_name(types[i]) +
+                 (!any_width.empty() && any_width[i] ? " (any)" : ""));
+    auto const raw_column = raw->get_column(static_cast<cudf::size_type>(i)).view();
+    auto const expected =
+      !any_width.empty() && any_width[i]
+        ? expns::cast_variant_integer(raw_column, types[i], status.views[i], stream)
+        : expns::cast_variant(raw_column, types[i], status.views[i], stream);
+    auto const expected_counts = expns::count_variant_statuses(*status.columns[i], stream);
+
+    auto const column = got.columns->get_column(static_cast<cudf::size_type>(i)).view();
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(column, *expected);
+    EXPECT_EQ(column.null_count(), expected->null_count());
+    EXPECT_EQ(column.nullable(), expected->nullable());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got.statuses[i], *status.columns[i]);
+    EXPECT_EQ(
+      std::vector<cudf::size_type>(got.status_counts[i].begin(), got.status_counts[i].end()),
+      expected_counts);
+
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      got_no_status.columns->get_column(static_cast<cudf::size_type>(i)), *expected);
+    EXPECT_EQ(got_no_status.status_counts[i], got.status_counts[i]);
+  }
+}
+
+// Every fused path under every target type, in one call
+void expect_all_targets_match(cudf::column_view const& variant)
+{
+  std::vector<std::string> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> any_width;
+  for (auto const& [type, any] : fused_targets()) {
+    for (auto const& path : fused_paths) {
+      paths.push_back(path);
+      types.push_back(type);
+      any_width.push_back(any);
+    }
+  }
+  expect_fused_matches_reference(variant, paths, types, any_width);
+}
+
+}  // namespace
+
+struct ExtractTypedVariantFieldsTest : public cudf::test::BaseFixture {};
+
+TEST_F(ExtractTypedVariantFieldsTest, EveryTypeMatchesGetAndCast)
+{
+  // More rows than one decode block takes for a path, and not a multiple of a mask word
+  auto const col = make_fused_input(10'003);
+  expect_all_targets_match(col);
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, SlicedInput)
+{
+  auto const col    = make_fused_input(5'000);
+  auto const sliced = cudf::slice(col, {1'237, 4'901}).front();
+  expect_all_targets_match(sliced);
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, SingleRowsAndMixedOrder)
+{
+  // Strings interleaved with other types, so the outputs are reordered on the way out, and
+  // duplicate paths with different types
+  auto const col = make_fused_input(97);
+  using cudf::data_type;
+  using cudf::type_id;
+  expect_fused_matches_reference(col,
+                                 {"a", "s", "a", "b", "s", "o.x", "a"},
+                                 {data_type{type_id::INT64},
+                                  data_type{type_id::STRING},
+                                  data_type{type_id::STRING},
+                                  data_type{type_id::FLOAT64},
+                                  data_type{type_id::INT8},
+                                  data_type{type_id::STRING},
+                                  data_type{type_id::INT64}},
+                                 {false, false, false, false, true, false, true});
+  // Only strings, and only fixed-width types
+  expect_fused_matches_reference(
+    col, {"s", "a", "o.y"}, std::vector<cudf::data_type>(3, data_type{type_id::STRING}), {});
+  expect_fused_matches_reference(
+    col, {"s", "a", "o.y"}, std::vector<cudf::data_type>(3, data_type{type_id::BOOL8}), {});
+  for (cudf::size_type row : {0, 1, 2, 3, 50}) {
+    expect_fused_matches_reference(cudf::slice(col, {row, row + 1}).front(),
+                                   {"s", "a"},
+                                   {data_type{type_id::STRING}, data_type{type_id::INT32}},
+                                   {});
+  }
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, ManyPathsAndDeepTrie)
+{
+  // Enough paths that the trie is staged in global memory, a chain deeper than the walk's
+  // per-thread stack, and shared prefixes
+  auto const col = make_fused_input(2'000);
+  std::vector<std::string> paths;
+  std::vector<cudf::data_type> types;
+  for (int i = 0; i < 3000; ++i) {
+    paths.push_back(std::format("$.f{}", i));
+    types.push_back(cudf::data_type{i % 2 == 0 ? cudf::type_id::STRING : cudf::type_id::INT64});
+  }
+  std::string chain = "$.o";
+  for (int i = 0; i < 20; ++i) {
+    chain += ".x";
+    paths.push_back(chain);
+    types.push_back(cudf::data_type{cudf::type_id::STRING});
+  }
+  for (auto const& path : fused_paths) {
+    paths.push_back(path);
+    types.push_back(cudf::data_type{cudf::type_id::STRING});
+  }
+  expect_fused_matches_reference(col, paths, types, {});
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, LongStrings)
+{
+  // Strings of every length class, enough of them that the chars span many copy batches
+  constexpr cudf::size_type num_rows = 3'001;
+  auto const meta                    = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (cudf::size_type row = 0; row < num_rows; ++row) {
+    auto const n = static_cast<std::size_t>(row % 7 == 0 ? 5'000 + row : row % 70);
+    std::string const text(n, static_cast<char>('a' + row % 26));
+    auto leaf = n < 64 && row % 2 == 0 ? enc_short_string(text) : enc_long_string(text);
+    val_rows.push_back(enc_object({{0, leaf}, {4, enc_short_string("")}}));
+  }
+  auto const col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(num_rows, meta), val_rows);
+  expect_fused_matches_reference(
+    col,
+    {"a", "s", "b"},
+    std::vector<cudf::data_type>(3, cudf::data_type{cudf::type_id::STRING}),
+    {});
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, IntegerOverflowAtEveryWidth)
+{
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (int64_t v : {int64_t{127},
+                    int64_t{128},
+                    int64_t{-128},
+                    int64_t{-129},
+                    int64_t{32767},
+                    int64_t{32768},
+                    int64_t{-32769},
+                    int64_t{std::numeric_limits<int32_t>::max()},
+                    int64_t{std::numeric_limits<int32_t>::max()} + 1,
+                    std::numeric_limits<int64_t>::min()}) {
+    val_rows.push_back(enc_object({{0, enc_int64(v)}}));
+    if (v >= std::numeric_limits<int32_t>::min() && v <= std::numeric_limits<int32_t>::max()) {
+      val_rows.push_back(enc_object({{0, enc_int32(static_cast<int32_t>(v))}}));
+    }
+  }
+  auto const col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows);
+  using cudf::data_type;
+  using cudf::type_id;
+  std::vector<cudf::data_type> const types{data_type{type_id::INT8},
+                                           data_type{type_id::INT16},
+                                           data_type{type_id::INT32},
+                                           data_type{type_id::INT64},
+                                           data_type{type_id::INT32}};
+  expect_fused_matches_reference(
+    col, {"a", "a", "a", "a", "a"}, types, {true, true, true, true, false});
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, EmptyInputAndNoPaths)
+{
+  auto const stream  = cudf::test::get_default_stream();
+  auto const variant = cudf::empty_like(make_xyz_three_row_variant());
+  std::vector<std::string_view> const paths{"x", "$.y.z"};
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::STRING},
+                                           cudf::data_type{cudf::type_id::DECIMAL64, -3}};
+  expns::extract_variant_fields_options options;
+  options.return_statuses = true;
+  auto const got = expns::extract_typed_variant_fields(*variant, paths, types, options, stream);
+  ASSERT_EQ(got.columns->num_columns(), 2);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(got.columns->get_column(i).type(), types[i]);
+    EXPECT_EQ(got.columns->get_column(i).size(), 0);
+    EXPECT_EQ(got.statuses[i]->size(), 0);
+    EXPECT_EQ(got.statuses[i]->type().id(), cudf::type_id::UINT8);
+    EXPECT_EQ(got.status_counts[i], (std::array<cudf::size_type, 9>{}));
+  }
+
+  auto const none = expns::extract_typed_variant_fields(
+    make_xyz_three_row_variant(), std::vector<std::string_view>{}, {}, {}, stream);
+  EXPECT_EQ(none.columns->num_columns(), 0);
+  EXPECT_TRUE(none.status_counts.empty());
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, RejectsInvalidArguments)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const col    = make_xyz_three_row_variant();
+  std::vector<std::string_view> const paths{"x", "y"};
+  auto const extract = [&](std::vector<cudf::data_type> const& types, std::vector<bool> any) {
+    expns::extract_variant_fields_options options;
+    options.any_width_integer = std::move(any);
+    return expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  };
+  auto const int64  = cudf::data_type{cudf::type_id::INT64};
+  auto const string = cudf::data_type{cudf::type_id::STRING};
+  EXPECT_THROW(static_cast<void>(extract({int64}, {})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({int64, cudf::data_type{cudf::type_id::UINT32}}, {})),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({int64, string}, {true})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({int64, string}, {false, true})), std::invalid_argument);
+  EXPECT_THROW(
+    static_cast<void>(extract({int64, cudf::data_type{cudf::type_id::FLOAT64}}, {false, true})),
+    std::invalid_argument);
+  EXPECT_NO_THROW(static_cast<void>(extract({int64, string}, {true, false})));
+  std::vector<std::string_view> const bad{"x", "$.a["};
+  std::vector<cudf::data_type> const two{int64, int64};
+  EXPECT_THROW(static_cast<void>(expns::extract_typed_variant_fields(col, bad, two, {}, stream)),
+               std::invalid_argument);
+  cudf::test::fixed_width_column_wrapper<int32_t> not_a_variant{1, 2};
+  EXPECT_THROW(
+    static_cast<void>(expns::extract_typed_variant_fields(not_a_variant, paths, two, {}, stream)),
+    std::invalid_argument);
+}
+
+namespace {
+
+constexpr uint8_t ST_UNKNOWN = static_cast<uint8_t>(op_status::UNKNOWN_TYPE);
+
+constexpr uint64_t type_bit(variant_primitive_type type)
+{
+  return uint64_t{1} << static_cast<int>(type);
+}
+
+// Statuses of `paths` as strings over `variant`, with `mask` as the unknown type mask
+std::vector<std::vector<uint8_t>> masked_statuses(cudf::column_view const& variant,
+                                                  std::vector<std::string_view> const& paths,
+                                                  uint64_t mask)
+{
+  auto const stream = cudf::test::get_default_stream();
+  expns::extract_variant_fields_options options;
+  options.unknown_type_mask = mask;
+  options.return_statuses   = true;
+  auto const got            = expns::extract_typed_variant_fields(
+    variant,
+    paths,
+    std::vector<cudf::data_type>(paths.size(), cudf::data_type{cudf::type_id::STRING}),
+    options,
+    stream);
+  std::vector<std::vector<uint8_t>> out;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    auto const host = cudf::test::to_host<uint8_t>(*got.statuses[i]).first;
+    out.emplace_back(host.begin(), host.end());
+    auto const counts = got.status_counts[i];
+    EXPECT_EQ(counts[ST_UNKNOWN], std::count(host.begin(), host.end(), ST_UNKNOWN));
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(ExtractTypedVariantFieldsTest, UnknownTypeMaskAtEveryDepth)
+{
+  using pt        = variant_primitive_type;
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  // Row 0: a root-level UUID; row 1: a root-level unknown type ID; row 2: {a: UUID};
+  // row 3: {o: {x: UUID}}; row 4: {arr: [UUID, unknown ID 25]}; row 5: {a: null};
+  // row 6: {a: INT64}; row 7: a root-level INT32; row 8: a null row
+  std::vector<std::vector<uint8_t>> const rows{
+    enc_uuid(),
+    enc_primitive(25),
+    enc_object({{0, enc_uuid()}}),
+    enc_object({{3, enc_object({{5, enc_uuid()}})}}),
+    enc_object({{1, enc_array({enc_uuid(), enc_primitive(25)})}}),
+    enc_object({{0, enc_null()}}),
+    enc_object({{0, enc_int64(1)}}),
+    enc_int32(5),
+    enc_int32(5)};
+  auto const col = wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(rows.size(), meta),
+                                          rows,
+                                          {true, true, true, true, true, true, true, true, false});
+
+  // The trie shares "a", "o.x" and "arr" between paths, and "arr[1].b" is one slot of two steps
+  std::vector<std::string_view> const paths{
+    "a", "a.b", "a.b.c", "o.x", "o.x.y", "o.x[0]", "arr[0]", "arr[0].b", "arr[1].b", "$[0]"};
+
+  constexpr auto M = ST_MISSING, U = ST_UNKNOWN, T = ST_MISMATCH, V = ST_VNULL, R = ST_ROW_NULL;
+  // Without a mask every step through a primitive is a missing path
+  // clang-format off
+  std::vector<std::vector<uint8_t>> const unmasked{
+    //  0  1  2  3  4  5  6  7  8
+    {M, M, T, M, M, V, T, M, R},  // a
+    {M, M, M, M, M, M, M, M, R},  // a.b
+    {M, M, M, M, M, M, M, M, R},  // a.b.c
+    {M, M, M, T, M, M, M, M, R},  // o.x
+    {M, M, M, M, M, M, M, M, R},  // o.x.y
+    {M, M, M, M, M, M, M, M, R},  // o.x[0]
+    {M, M, M, M, T, M, M, M, R},  // arr[0]
+    {M, M, M, M, M, M, M, M, R},  // arr[0].b
+    {M, M, M, M, M, M, M, M, R},  // arr[1].b
+    {M, M, M, M, M, M, M, M, R},  // $[0]
+  };
+  // clang-format on
+  EXPECT_EQ(masked_statuses(col, paths, 0), unmasked);
+  // A mask of types that never appear on a step changes nothing
+  EXPECT_EQ(masked_statuses(col, paths, type_bit(pt::DATE) | type_bit(pt::BINARY)), unmasked);
+
+  // UUID and ID 25 unknown: every step from one of them is UNKNOWN_TYPE, the leaves are unchanged
+  // clang-format off
+  std::vector<std::vector<uint8_t>> const masked{
+    //  0  1  2  3  4  5  6  7  8
+    {U, U, T, M, M, V, T, M, R},  // a
+    {U, U, U, M, M, M, M, M, R},  // a.b
+    {U, U, U, M, M, M, M, M, R},  // a.b.c
+    {U, U, M, T, M, M, M, M, R},  // o.x
+    {U, U, M, U, M, M, M, M, R},  // o.x.y
+    {U, U, M, U, M, M, M, M, R},  // o.x[0]
+    {U, U, M, M, T, M, M, M, R},  // arr[0]
+    {U, U, M, M, U, M, M, M, R},  // arr[0].b
+    {U, U, M, M, U, M, M, M, R},  // arr[1].b
+    {U, U, M, M, M, M, M, M, R},  // $[0]
+  };
+  // clang-format on
+  EXPECT_EQ(masked_statuses(col, paths, type_bit(pt::UUID) | (uint64_t{1} << 25)), masked);
+
+  // Variant null and INT32/INT64 as unknown: a step from a null or from those integers
+  auto expected = unmasked;
+  for (auto path : {1, 2}) {
+    expected[path][5] = U;  // {a: null}
+    expected[path][6] = U;  // {a: INT64}
+  }
+  for (auto path : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+    expected[path][7] = U;  // root INT32
+  }
+  EXPECT_EQ(
+    masked_statuses(col, paths, type_bit(pt::NULLVAL) | type_bit(pt::INT32) | type_bit(pt::INT64)),
+    expected);
+
+  // Every bit set: every step from any primitive is unknown
+  auto const all = masked_statuses(col, paths, ~uint64_t{0});
+  EXPECT_EQ(all[0], (std::vector<uint8_t>{U, U, T, M, M, V, T, U, R}));
+  EXPECT_EQ(all[1], (std::vector<uint8_t>{U, U, U, M, M, U, U, U, R}));
+  EXPECT_EQ(all[8], (std::vector<uint8_t>{U, U, M, M, U, M, M, U, R}));
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, UnknownTypeMaskOnLargeInput)
+{
+  // Masked and unmasked results differ only where a path stepped through a masked primitive: those
+  // rows were MISSING_PATH and become UNKNOWN_TYPE
+  using pt       = variant_primitive_type;
+  auto const col = make_fused_input(6'007);
+  std::vector<std::string_view> const paths(fused_paths.begin(), fused_paths.end());
+  auto const plain  = masked_statuses(col, paths, 0);
+  auto const masked = masked_statuses(
+    col,
+    paths,
+    type_bit(pt::UUID) | type_bit(pt::BINARY) | type_bit(pt::INT8) | (uint64_t{1} << 25));
+  std::size_t changed = 0;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    for (std::size_t row = 0; row < plain[i].size(); ++row) {
+      if (plain[i][row] != masked[i][row]) {
+        EXPECT_EQ(plain[i][row], ST_MISSING);
+        EXPECT_EQ(masked[i][row], ST_UNKNOWN);
+        ++changed;
+      }
+    }
+  }
+  EXPECT_GT(changed, 0u);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

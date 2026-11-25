@@ -21,7 +21,12 @@ public enum VariantOperationStatus {
   TYPE_MISMATCH(4),
   MALFORMED_VARIANT(5),
   OVERFLOW(6),
-  INVALID_CONVERSION(7);
+  INVALID_CONVERSION(7),
+  /**
+   * A path step met a primitive whose type ID the caller marked as unknown; see
+   * {@link VariantUtils#extractTypedVariantFields}.
+   */
+  UNKNOWN_TYPE(8);
 
   private static final VariantOperationStatus[] STATUSES = VariantOperationStatus.values();
 
