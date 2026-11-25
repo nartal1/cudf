@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 /**
  * @file
@@ -110,6 +111,53 @@ namespace io::parquet::experimental {
   std::optional<mutable_column_view> status = std::nullopt,
   cuda::stream_ref stream                   = cudf::get_default_stream(),
   cudf::memory_resources mr                 = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Decode a VARIANT value column into a signed integer column, accepting every VARIANT
+ * integer encoding.
+ *
+ * Unlike `cast_variant`, which decodes a row only when its encoded width matches `desired_type`,
+ * this decodes a row encoded as any of `INT8`, `INT16`, `INT32` or `INT64`: the value is
+ * sign-extended and, when it does not fit `desired_type`, the row is null with
+ * `variant_operation_status::OVERFLOW`. All other rows get the same value and status as from
+ * `cast_variant`: an encoded Variant null gives `VARIANT_NULL`, any other recognized type, object
+ * or array gives `TYPE_MISMATCH`, and an empty or truncated blob or an unknown type ID gives
+ * `MALFORMED_VARIANT`.
+ *
+ * @param values `list<uint8>` column of VARIANT-encoded value bytes
+ * @param desired_type Target type: `INT8`, `INT16`, `INT32` or `INT64`
+ * @param status Optional in-out parameter, as in `cast_variant`
+ * @param stream CUDA stream
+ * @param mr Device memory resource
+ * @return Integer column of type `desired_type` decoded from the VARIANT value blobs
+ *
+ * @throws std::invalid_argument if `values` is not a `list<uint8>` column; if `desired_type` is
+ *         not a signed integer type; or if `status` is provided but is nullable, not `UINT8`, or
+ *         has a different row count than `values`
+ */
+[[nodiscard]] std::unique_ptr<column> cast_variant_integer(
+  column_view const& values,
+  data_type desired_type,
+  std::optional<mutable_column_view> status = std::nullopt,
+  cuda::stream_ref stream                   = cudf::get_default_stream(),
+  cudf::memory_resources mr                 = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Count the rows of each `variant_operation_status` in a status column.
+ *
+ * Reads the column once and copies the counts to the host, so that a caller can learn how many
+ * rows hold each status with a single synchronization instead of one reduction per status.
+ *
+ * @param status Non-nullable `UINT8` column of `variant_operation_status` values, such as the
+ *        `status` filled by `get_variant_field`, `get_variant_fields` or `cast_variant`
+ * @param stream CUDA stream
+ * @return One count per status, indexed by the status value, for every `variant_operation_status`
+ *
+ * @throws std::invalid_argument if `status` is nullable or not `UINT8`, or if it holds a value
+ *         that is not a `variant_operation_status`
+ */
+[[nodiscard]] std::vector<size_type> count_variant_statuses(
+  column_view const& status, cuda::stream_ref stream = cudf::get_default_stream());
 
 /**
  * @brief Convenience wrapper: extract a nested object value by path and decode into a typed column.
