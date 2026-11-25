@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1076,6 +1077,246 @@ public class VariantUtilsTest extends CudfTestBase {
       assertColumnsAreEqual(expectedValues, result.getValue());
       assertStatusColumnsAreEqual(expectedStatus, result.getStatus());
       assertEquals(0, result.getStatus().getNullCount());
+    }
+  }
+
+  @Test
+  void castVariantIntegerAcceptsEveryWidth() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.int8(-5),
+             VariantEncoder.int16(-300),
+             VariantEncoder.int32(70000),
+             VariantEncoder.int64(1L << 40),
+             VariantEncoder.int64(Long.MIN_VALUE),
+             null);
+         ColumnVector got = VariantUtils.castVariantInteger(values, DType.INT64);
+         ColumnVector expected =
+             ColumnVector.fromBoxedLongs(-5L, -300L, 70000L, 1L << 40, Long.MIN_VALUE, null)) {
+      assertColumnsAreEqual(expected, got);
+    }
+  }
+
+  @Test
+  void castVariantIntegerNarrowsWithOverflowStatus() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.int8(127),
+             VariantEncoder.int16(128),
+             VariantEncoder.int16(-128),
+             VariantEncoder.int32(-129),
+             VariantEncoder.int64(5),
+             VariantEncoder.int64(1L << 40));
+         VariantOperationResult toByte = VariantUtils.castVariantIntegerWithStatus(values, DType.INT8);
+         VariantOperationResult toInt = VariantUtils.castVariantIntegerWithStatus(values, DType.INT32);
+         ColumnVector plainShort = VariantUtils.castVariantInteger(values, DType.INT16);
+         ColumnVector expectedBytes = ColumnVector.fromBoxedBytes(
+             (byte) 127, null, (byte) -128, null, (byte) 5, null);
+         ColumnVector expectedByteStatus = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.OVERFLOW),
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.OVERFLOW),
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.OVERFLOW));
+         ColumnVector expectedInts = ColumnVector.fromBoxedInts(127, 128, -128, -129, 5, null);
+         ColumnVector expectedShorts = ColumnVector.fromBoxedShorts(
+             (short) 127, (short) 128, (short) -128, (short) -129, (short) 5, null)) {
+      assertColumnsAreEqual(expectedBytes, toByte.getValue());
+      assertStatusColumnsAreEqual(expectedByteStatus, toByte.getStatus());
+      assertColumnsAreEqual(expectedInts, toInt.getValue());
+      assertColumnsAreEqual(expectedShorts, plainShort);
+    }
+  }
+
+  @Test
+  void castVariantIntegerStatusMatchesExactCastForNonIntegers() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.nullValue(),
+             VariantEncoder.string("12"),
+             VariantEncoder.float64(1.5),
+             VariantEncoder.bool(true),
+             VariantEncoder.decimal4(1234, 2),
+             bytes(0xfc),
+             bytes(),
+             null);
+         VariantOperationResult integer =
+             VariantUtils.castVariantIntegerWithStatus(values, DType.INT64);
+         VariantOperationResult exact =
+             VariantUtils.castVariantValueWithStatus(values, DType.INT64);
+         ColumnVector expectedStatus = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.VARIANT_NULL),
+             statusId(VariantOperationStatus.TYPE_MISMATCH),
+             statusId(VariantOperationStatus.TYPE_MISMATCH),
+             statusId(VariantOperationStatus.TYPE_MISMATCH),
+             statusId(VariantOperationStatus.TYPE_MISMATCH),
+             statusId(VariantOperationStatus.MALFORMED_VARIANT),
+             statusId(VariantOperationStatus.MALFORMED_VARIANT),
+             statusId(VariantOperationStatus.ROW_NULL))) {
+      assertStatusColumnsAreEqual(expectedStatus, integer.getStatus());
+      assertStatusColumnsAreEqual(exact.getStatus(), integer.getStatus());
+      assertEquals(values.getRowCount(), integer.getValue().getNullCount());
+    }
+  }
+
+  @Test
+  void castVariantIntegerPropagatesPriorStatusWithoutModifyingIt() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.int8(1),
+             VariantEncoder.int16(2),
+             VariantEncoder.int32(3),
+             VariantEncoder.int64(4));
+         ColumnVector priorStatus = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.MISSING_PATH),
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.MALFORMED_VARIANT));
+         ColumnVector expectedOriginal = priorStatus.copyToColumnVector();
+         VariantOperationResult result =
+             VariantUtils.castVariantIntegerWithStatus(values, DType.INT64, priorStatus);
+         ColumnVector expectedValues = ColumnVector.fromBoxedLongs(1L, null, 3L, null)) {
+      assertColumnsAreEqual(expectedValues, result.getValue());
+      assertStatusColumnsAreEqual(expectedOriginal, result.getStatus());
+      assertColumnsAreEqual(expectedOriginal, priorStatus);
+    }
+  }
+
+  @Test
+  void castVariantIntegerAfterMultiFieldExtraction() {
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("a", VariantEncoder.int8(7)),
+                 field("b", VariantEncoder.int64(1L << 40))))),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("a", VariantEncoder.int32(100000)),
+                 field("b", VariantEncoder.nullValue())))),
+             null)) {
+      VariantOperationResult[] raw =
+          VariantUtils.getVariantFieldValuesWithStatus(variant, new String[] {"a", "b"});
+      try (VariantOperationResult a = raw[0];
+           VariantOperationResult b = raw[1];
+           VariantOperationResult aInts =
+               VariantUtils.castVariantIntegerWithStatus(a.getValue(), DType.INT32, a.getStatus());
+           VariantOperationResult bInts =
+               VariantUtils.castVariantIntegerWithStatus(b.getValue(), DType.INT32, b.getStatus());
+           ColumnVector expectedA = ColumnVector.fromBoxedInts(7, 100000, null);
+           ColumnVector expectedB = ColumnVector.fromBoxedInts(null, null, null);
+           ColumnVector expectedBStatus = ColumnVector.fromUnsignedBytes(
+               statusId(VariantOperationStatus.OVERFLOW),
+               statusId(VariantOperationStatus.VARIANT_NULL),
+               statusId(VariantOperationStatus.ROW_NULL))) {
+        assertColumnsAreEqual(expectedA, aInts.getValue());
+        assertColumnsAreEqual(expectedB, bInts.getValue());
+        assertStatusColumnsAreEqual(expectedBStatus, bInts.getStatus());
+        assertEquals(1L, VariantUtils.countVariantStatuses(bInts.getStatus())[
+            VariantOperationStatus.OVERFLOW.getNativeId()]);
+      }
+    }
+  }
+
+  @Test
+  void castVariantIntegerRejectsInvalidArguments() {
+    try (ColumnVector values = ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int8(1));
+         ColumnVector wrongLength = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.SUCCESS), statusId(VariantOperationStatus.SUCCESS))) {
+      for (DType type : new DType[] {DType.FLOAT64, DType.UINT8, DType.STRING, DType.BOOL8,
+          DType.create(DType.DTypeEnum.DECIMAL64, -2)}) {
+        assertThrows(IllegalArgumentException.class,
+            () -> VariantUtils.castVariantInteger(values, type).close(), type.toString());
+      }
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.castVariantInteger(values, null).close());
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.castVariantIntegerWithStatus(values, DType.INT64, wrongLength)
+              .close());
+    }
+  }
+
+  @Test
+  void castVariantIntegerOnEmptyAndSlicedInput() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.int8(1),
+             VariantEncoder.int16(2),
+             VariantEncoder.int32(3),
+             VariantEncoder.int64(4));
+         ColumnVector empty = ColumnVector.fromLists(BINARY_TYPE);
+         ColumnVector gotEmpty = VariantUtils.castVariantInteger(empty, DType.INT16);
+         ColumnVector expected = ColumnVector.fromBoxedLongs(2L, 3L)) {
+      assertEquals(0, gotEmpty.getRowCount());
+      assertEquals(DType.INT16, gotEmpty.getType());
+      ColumnVector[] slices = values.slice(1, 3);
+      try (ColumnVector slice = slices[0];
+           ColumnVector got = VariantUtils.castVariantInteger(slice, DType.INT64)) {
+        assertColumnsAreEqual(expected, got);
+      }
+    }
+  }
+
+  @Test
+  void countVariantStatusesCountsEveryStatus() {
+    VariantOperationStatus[] all = VariantOperationStatus.values();
+    try (ColumnVector status = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.MISSING_PATH),
+             statusId(VariantOperationStatus.VARIANT_NULL),
+             statusId(VariantOperationStatus.VARIANT_NULL),
+             statusId(VariantOperationStatus.OVERFLOW),
+             statusId(VariantOperationStatus.ROW_NULL));
+         ColumnVector empty = ColumnVector.fromUnsignedBytes()) {
+      long[] counts = VariantUtils.countVariantStatuses(status);
+      assertEquals(all.length, counts.length);
+      long[] expected = new long[all.length];
+      expected[VariantOperationStatus.SUCCESS.getNativeId()] = 2;
+      expected[VariantOperationStatus.MISSING_PATH.getNativeId()] = 1;
+      expected[VariantOperationStatus.VARIANT_NULL.getNativeId()] = 2;
+      expected[VariantOperationStatus.OVERFLOW.getNativeId()] = 1;
+      expected[VariantOperationStatus.ROW_NULL.getNativeId()] = 1;
+      assertArrayEquals(expected, counts);
+      assertArrayEquals(new long[all.length], VariantUtils.countVariantStatuses(empty));
+    }
+  }
+
+  @Test
+  void countVariantStatusesOverManyRowsAndSlices() {
+    int rows = 1_000_003;
+    int statuses = VariantOperationStatus.values().length;
+    byte[] data = new byte[rows];
+    for (int i = 0; i < rows; i++) {
+      data[i] = (byte) (i % statuses);
+    }
+    try (ColumnVector status = ColumnVector.fromUnsignedBytes(data)) {
+      long[] counts = VariantUtils.countVariantStatuses(status);
+      for (int s = 0; s < statuses; s++) {
+        assertEquals(rows / statuses + (s < rows % statuses ? 1 : 0), counts[s]);
+      }
+      ColumnVector[] slices = status.slice(5, 5 + 2 * statuses);
+      try (ColumnVector slice = slices[0]) {
+        long[] sliceCounts = VariantUtils.countVariantStatuses(slice);
+        for (int s = 0; s < statuses; s++) {
+          assertEquals(2, sliceCounts[s]);
+        }
+      }
+    }
+  }
+
+  @Test
+  void countVariantStatusesRejectsInvalidInput() {
+    try (ColumnVector notAStatus = ColumnVector.fromUnsignedBytes((byte) 0, (byte) 9);
+         ColumnVector wrongType = ColumnVector.fromBytes((byte) 0);
+         ColumnVector nullable = ColumnVector.fromBoxedUnsignedBytes((byte) 0, null)) {
+      // Only the native count sees the values, and it reports them through CudfException.
+      assertThrows(CudfException.class, () -> VariantUtils.countVariantStatuses(notAStatus));
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.countVariantStatuses(wrongType));
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.countVariantStatuses(nullable));
+      assertThrows(NullPointerException.class, () -> VariantUtils.countVariantStatuses(null));
     }
   }
 

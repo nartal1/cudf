@@ -35,6 +35,7 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -798,6 +799,51 @@ __device__ op_status cast_status_for_primitive(device_span<uint8_t const> val)
                                              : op_status::MALFORMED_VARIANT;
 }
 
+__device__ constexpr bool is_integer_primitive_type(primitive_type ptype)
+{
+  return ptype == primitive_type::INT8 || ptype == primitive_type::INT16 ||
+         ptype == primitive_type::INT32 || ptype == primitive_type::INT64;
+}
+
+/**
+ * @brief Decode a VARIANT integer of any encoded width, sign-extended to 64 bits.
+ *
+ * @return The value, or nullopt when `enc` is not a complete `INT8`, `INT16`, `INT32` or `INT64`
+ */
+__device__ cuda::std::optional<int64_t> decode_any_width_integer(device_span<uint8_t const> enc)
+{
+  if (enc.empty() || decode_basic_type(enc[0]) != basic_type::PRIMITIVE) {
+    return cuda::std::nullopt;
+  }
+  auto const widen = [](auto const& value) -> cuda::std::optional<int64_t> {
+    if (!value.has_value()) { return cuda::std::nullopt; }
+    return static_cast<int64_t>(*value);
+  };
+  switch (static_cast<primitive_type>(variant_value_header(enc[0]))) {
+    case primitive_type::INT8: return widen(decode_primitive<int8_t>(enc));
+    case primitive_type::INT16: return widen(decode_primitive<int16_t>(enc));
+    case primitive_type::INT32: return widen(decode_primitive<int32_t>(enc));
+    case primitive_type::INT64: return decode_primitive<int64_t>(enc);
+    default: return cuda::std::nullopt;
+  }
+}
+
+/**
+ * @brief Status helper for `decode_any_width_integer`: classifies why it failed to decode `val`,
+ * the same way `cast_status_for_primitive` does for one width.
+ */
+__device__ op_status cast_status_for_any_width_integer(device_span<uint8_t const> val)
+{
+  if (val.empty()) { return op_status::MALFORMED_VARIANT; }
+  if (is_variant_null(val)) { return op_status::VARIANT_NULL; }
+  if (decode_basic_type(val[0]) != basic_type::PRIMITIVE) { return op_status::TYPE_MISMATCH; }
+  auto const ptype = static_cast<primitive_type>(variant_value_header(val[0]));
+  // An integer header whose payload is truncated
+  if (is_integer_primitive_type(ptype)) { return op_status::MALFORMED_VARIANT; }
+  return is_recognized_primitive_type(ptype) ? op_status::TYPE_MISMATCH
+                                             : op_status::MALFORMED_VARIANT;
+}
+
 // The spec allows a scale in [0, 38] for every decimal width.
 constexpr int variant_decimal_max_scale = 38;
 
@@ -1212,6 +1258,86 @@ CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_primitive_kernel(
       cudf::clear_bit(d_null_mask, row);
       if (d_status != nullptr) { d_status[row] = cast_status_for_primitive<T>(val); }
     }
+  }
+}
+
+/**
+ * @brief Per-row kernel: decode each VARIANT integer of any encoded width into `T`. A value that
+ * does not fit `T` gives a null row with `OVERFLOW`. Same null and status protocol as
+ * `cast_variant_primitive_kernel`.
+ */
+template <variant_int T>
+CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_any_width_integer_kernel(
+  cudf::lists_column_device_view values,
+  device_span<T> d_output,
+  bitmask_type* d_null_mask,
+  op_status* d_status)  // nullptr when no status was requested
+{
+  auto const num_rows = static_cast<size_type>(d_output.size());
+  auto const tid      = cudf::detail::grid_1d::global_thread_id<block_size>();
+  auto const stride   = cudf::detail::grid_1d::grid_stride<block_size>();
+
+  for (auto row = tid; row < num_rows; row += stride) {
+    if (!should_decode_row(row, d_null_mask, d_status)) {
+      d_output[row] = T{};
+      continue;
+    }
+
+    auto const val     = list_row_span(values, row);
+    auto const decoded = decode_any_width_integer(val);
+    if (decoded.has_value() && cuda::std::in_range<T>(*decoded)) {
+      d_output[row] = static_cast<T>(*decoded);
+      if (d_status != nullptr) { d_status[row] = op_status::SUCCESS; }
+    } else {
+      d_output[row] = T{};
+      cudf::clear_bit(d_null_mask, row);
+      if (d_status != nullptr) {
+        d_status[row] =
+          decoded.has_value() ? op_status::OVERFLOW : cast_status_for_any_width_integer(val);
+      }
+    }
+  }
+}
+
+constexpr int num_variant_statuses = static_cast<int>(op_status::INVALID_CONVERSION) + 1;
+
+// Each thread of `count_variant_statuses_kernel` counts this many rows on average, so that most
+// of the counting happens in registers rather than in the block reductions
+constexpr int status_rows_per_thread = 16;
+
+/**
+ * @brief Count the rows holding each status. Each thread counts its rows in registers, each block
+ * sums its threads' counts, and one thread per block adds them to `d_counts`. A value that is not a
+ * status is not counted, which the caller detects from the total.
+ */
+CUDF_KERNEL __launch_bounds__(block_size) void count_variant_statuses_kernel(
+  device_span<uint8_t const> d_status, size_type* d_counts)
+{
+  using block_reduce = cub::BlockReduce<size_type, block_size>;
+  __shared__ typename block_reduce::TempStorage temp_storage;
+
+  auto const num_rows = static_cast<cudf::thread_index_type>(d_status.size());
+  auto const tid      = cudf::detail::grid_1d::global_thread_id<block_size>();
+  auto const stride   = cudf::detail::grid_1d::grid_stride<block_size>();
+
+  cuda::std::array<size_type, num_variant_statuses> counts{};
+  for (auto row = tid; row < num_rows; row += stride) {
+    auto const status = d_status[row];
+#pragma unroll
+    for (int s = 0; s < num_variant_statuses; ++s) {
+      counts[s] += (status == s);
+    }
+  }
+
+#pragma unroll
+  for (int s = 0; s < num_variant_statuses; ++s) {
+    auto const block_count = block_reduce(temp_storage).Sum(counts[s]);
+    if (threadIdx.x == 0 && block_count != 0) {
+      cuda::atomic_ref<size_type, cuda::thread_scope_device>{d_counts[s]}.fetch_add(
+        block_count, cuda::std::memory_order_relaxed);
+    }
+    // The reduction storage is reused for the next status
+    __syncthreads();
   }
 }
 
@@ -1986,6 +2112,90 @@ std::unique_ptr<column> cast_variant(column_view const& values,
       status.has_value() ? reinterpret_cast<op_status*>(status->data<uint8_t>()) : nullptr});
 }
 
+std::unique_ptr<column> cast_variant_integer(column_view const& values,
+                                             data_type desired_type,
+                                             std::optional<mutable_column_view> status,
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr)
+{
+  validate_variant_child(values);
+  auto const id = desired_type.id();
+  CUDF_EXPECTS(
+    id == type_id::INT8 || id == type_id::INT16 || id == type_id::INT32 || id == type_id::INT64,
+    "unsupported type for variant integer cast: " + cudf::type_to_name(desired_type),
+    std::invalid_argument);
+
+  size_type const num_rows = values.size();
+  validate_status_column(status, num_rows, "the values column");
+  if (num_rows == 0) { return make_empty_column(desired_type); }
+
+  auto val_device_view = column_device_view::create(values, stream);
+  cudf::lists_column_device_view val_lists_device_view(*val_device_view);
+
+  auto null_mask    = values.nullable()
+                        ? cudf::detail::copy_bitmask(values, stream, mr)
+                        : cudf::create_null_mask(num_rows, mask_state::ALL_VALID, stream, mr);
+  auto* d_null_mask = null_mask.data();
+  auto* d_status =
+    status.has_value() ? reinterpret_cast<op_status*>(status->data<uint8_t>()) : nullptr;
+
+  auto const decode = [&]<typename T>() {
+    rmm::device_buffer data{num_rows * sizeof(T), stream, mr.get_output_mr()};
+    auto const grid = cudf::detail::grid_1d{num_rows, block_size};
+    auto const d_out =
+      device_span<T>{static_cast<T*>(data.data()), static_cast<std::size_t>(num_rows)};
+    cast_variant_any_width_integer_kernel<T><<<grid.num_blocks, block_size, 0, stream.get()>>>(
+      val_lists_device_view, d_out, d_null_mask, d_status);
+    CUDF_CUDA_TRY(cudaGetLastError());
+    return data;
+  };
+  auto data = [&] {
+    switch (id) {
+      case type_id::INT8: return decode.template operator()<int8_t>();
+      case type_id::INT16: return decode.template operator()<int16_t>();
+      case type_id::INT32: return decode.template operator()<int32_t>();
+      default: return decode.template operator()<int64_t>();
+    }
+  }();
+
+  auto const null_count = num_rows - cudf::detail::count_set_bits(d_null_mask, 0, num_rows, stream);
+  return std::make_unique<column>(desired_type,
+                                  num_rows,
+                                  std::move(data),
+                                  null_count > 0
+                                    ? std::move(null_mask)
+                                    : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                  null_count);
+}
+
+std::vector<size_type> count_variant_statuses(column_view const& status, cuda::stream_ref stream)
+{
+  CUDF_EXPECTS(!status.nullable(),
+               "status column must not be nullable; use row_null for SQL-null rows",
+               std::invalid_argument);
+  CUDF_EXPECTS(
+    status.type().id() == type_id::UINT8, "status column must be UINT8", std::invalid_argument);
+
+  size_type const num_rows = status.size();
+  if (num_rows == 0) { return std::vector<size_type>(num_variant_statuses, 0); }
+
+  auto d_counts = cudf::detail::make_zeroed_device_uvector_async<size_type>(
+    num_variant_statuses, stream, cudf::get_current_device_resource_ref());
+  auto const rows_per_block = block_size * status_rows_per_thread;
+  auto const num_blocks     = cudf::detail::div_rounding_up_safe(num_rows, rows_per_block);
+  count_variant_statuses_kernel<<<num_blocks, block_size, 0, stream.get()>>>(
+    device_span<uint8_t const>{status.data<uint8_t>(), static_cast<std::size_t>(num_rows)},
+    d_counts.data());
+  CUDF_CUDA_TRY(cudaGetLastError());
+
+  auto counts       = cudf::detail::make_std_vector(d_counts, stream);
+  auto const totals = std::accumulate(counts.begin(), counts.end(), int64_t{0});
+  CUDF_EXPECTS(totals == num_rows,
+               "status column holds a value that is not a variant_operation_status",
+               std::invalid_argument);
+  return counts;
+}
+
 std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
                                               std::span<std::string_view const> paths,
                                               std::span<data_type const> desired_types,
@@ -2089,6 +2299,22 @@ std::unique_ptr<column> get_variant_type_id(column_view const& values,
 {
   CUDF_FUNC_RANGE();
   return detail::get_variant_type_id(values, stream, mr);
+}
+
+std::unique_ptr<column> cast_variant_integer(column_view const& values,
+                                             data_type desired_type,
+                                             std::optional<mutable_column_view> status,
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::cast_variant_integer(values, desired_type, status, stream, mr);
+}
+
+std::vector<size_type> count_variant_statuses(column_view const& status, cuda::stream_ref stream)
+{
+  CUDF_FUNC_RANGE();
+  return detail::count_variant_statuses(status, stream);
 }
 
 std::unique_ptr<column> extract_variant_field(column_view const& variant_column,

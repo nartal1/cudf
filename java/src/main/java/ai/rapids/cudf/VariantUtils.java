@@ -36,6 +36,29 @@ public class VariantUtils {
     }
   }
 
+  private static final EnumSet<DType.DTypeEnum> INTEGER_TYPE_IDS = EnumSet.of(
+      DType.DTypeEnum.INT8, DType.DTypeEnum.INT16, DType.DTypeEnum.INT32, DType.DTypeEnum.INT64);
+
+  private static void validateIntegerTargetType(DType targetType) {
+    Objects.requireNonNull(targetType, "targetType");
+    if (!INTEGER_TYPE_IDS.contains(targetType.getTypeId())) {
+      throw new IllegalArgumentException(
+          "unsupported Variant integer target type: " + targetType);
+    }
+  }
+
+  private static void validateStatus(ColumnView status, String name) {
+    Objects.requireNonNull(status, name);
+    if (!DType.UINT8.equals(status.getType())) {
+      throw new IllegalArgumentException(
+          name + " must have type UINT8, found " + status.getType());
+    }
+    if (status.getValid() != null) {
+      throw new IllegalArgumentException(
+          name + " must not have a validity buffer, even when all rows are valid");
+    }
+  }
+
   private static void validatePriorStatus(ColumnView values, ColumnView priorStatus) {
     Objects.requireNonNull(priorStatus, "priorStatus");
     if (!DType.UINT8.equals(priorStatus.getType())) {
@@ -442,6 +465,86 @@ public class VariantUtils {
         variantStruct.getNativeView(), paths, typeIds, scales, true), results);
   }
 
+  /**
+   * Decode raw Variant values into a signed integer column, accepting every Variant integer
+   * encoding.
+   *
+   * <p>Unlike {@link #castVariantValue(ColumnView, DType)}, which decodes a row only when its
+   * encoded width matches {@code targetType}, this decodes a row encoded as any of INT8, INT16,
+   * INT32 or INT64. The value is sign-extended and, when it does not fit {@code targetType}, the
+   * row is null. Every other row is decoded as by {@link #castVariantValue(ColumnView, DType)}:
+   * input nulls, encoded Variant nulls, other types and malformed values produce null rows.
+   *
+   * @param valueBytes LIST&lt;UINT8&gt; column of raw Variant-encoded values
+   * @param targetType {@link DType#INT8}, {@link DType#INT16}, {@link DType#INT32} or
+   *                   {@link DType#INT64}
+   * @return the decoded integer column
+   */
+  public static ColumnVector castVariantInteger(ColumnView valueBytes, DType targetType) {
+    Objects.requireNonNull(valueBytes, "valueBytes");
+    validateIntegerTargetType(targetType);
+    return new ColumnVector(castVariantInteger(
+        valueBytes.getNativeView(), targetType.getTypeId().getNativeId()));
+  }
+
+  /**
+   * Decode raw Variant values as {@link #castVariantInteger(ColumnView, DType)} does and return a
+   * per-row operation status. A value that does not fit {@code targetType} reports
+   * {@link VariantOperationStatus#OVERFLOW}; every other row reports the status that
+   * {@link #castVariantValueWithStatus(ColumnView, DType)} gives it.
+   *
+   * @param valueBytes LIST&lt;UINT8&gt; column of raw Variant-encoded values
+   * @param targetType {@link DType#INT8}, {@link DType#INT16}, {@link DType#INT32} or
+   *                   {@link DType#INT64}
+   * @return owning value and status columns
+   */
+  public static VariantOperationResult castVariantIntegerWithStatus(
+      ColumnView valueBytes, DType targetType) {
+    Objects.requireNonNull(valueBytes, "valueBytes");
+    validateIntegerTargetType(targetType);
+    return new VariantOperationResult(castVariantIntegerWithStatus(
+        valueBytes.getNativeView(), targetType.getTypeId().getNativeId(), 0));
+  }
+
+  /**
+   * Decode raw Variant values as {@link #castVariantInteger(ColumnView, DType)} does while
+   * propagating status from an earlier raw extraction, the same way
+   * {@link #castVariantValueWithStatus(ColumnView, DType, ColumnView)} does. The incoming status
+   * is copied and never modified.
+   *
+   * @param valueBytes LIST&lt;UINT8&gt; column of raw Variant-encoded values
+   * @param targetType {@link DType#INT8}, {@link DType#INT16}, {@link DType#INT32} or
+   *                   {@link DType#INT64}
+   * @param priorStatus UINT8 status column aligned with {@code valueBytes}, with no validity
+   *                    buffer (an all-valid mask is also rejected)
+   * @return owning value and final status columns
+   */
+  public static VariantOperationResult castVariantIntegerWithStatus(
+      ColumnView valueBytes, DType targetType, ColumnView priorStatus) {
+    Objects.requireNonNull(valueBytes, "valueBytes");
+    validateIntegerTargetType(targetType);
+    validatePriorStatus(valueBytes, priorStatus);
+    return new VariantOperationResult(castVariantIntegerWithStatus(
+        valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
+        priorStatus.getNativeView()));
+  }
+
+  /**
+   * Count the rows holding each {@link VariantOperationStatus} in a status column, reading the
+   * column once and copying the counts to the host with one synchronization.
+   *
+   * @param status UINT8 status column with no validity buffer, such as the status of a
+   *               {@link VariantOperationResult}
+   * @return the counts, indexed by {@link VariantOperationStatus#getNativeId()}, with one entry
+   *         per status
+   * @throws IllegalArgumentException if {@code status} is not UINT8 or has a validity buffer
+   * @throws CudfException if {@code status} holds a value that is not a status
+   */
+  public static long[] countVariantStatuses(ColumnView status) {
+    validateStatus(status, "status");
+    return countVariantStatuses(status.getNativeView());
+  }
+
   private static native long getVariantFieldValue(long variantStructHandle, String path);
 
   private static native long[] getVariantFieldValueWithStatus(
@@ -460,6 +563,13 @@ public class VariantUtils {
 
   private static native long[] extractVariantFieldWithStatus(
       long variantStructHandle, String path, int cudfTypeId, int scale);
+
+  private static native long castVariantInteger(long valueBytesHandle, int cudfTypeId);
+
+  private static native long[] castVariantIntegerWithStatus(
+      long valueBytesHandle, int cudfTypeId, long priorStatusHandle);
+
+  private static native long[] countVariantStatuses(long statusHandle);
 
   // Returns paths.length value handles, followed by paths.length status handles when withStatus.
   private static native long[] getVariantFieldValues(

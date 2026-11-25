@@ -3403,4 +3403,342 @@ TEST_F(ExtractVariantFieldsStatusTest, CastStatusReachesBatchedOutput)
                         {ST_MISSING, ST_MISSING, ST_MISSING}});
 }
 
+namespace {
+
+// A list<uint8> column of VARIANT value blobs, one per row, with optional row validity.
+std::unique_ptr<cudf::column> make_value_rows(std::vector<std::vector<uint8_t>> const& rows,
+                                              std::vector<bool> const& validity = {})
+{
+  auto const n = static_cast<cudf::size_type>(rows.size());
+  std::vector<int32_t> offsets(n + 1, 0);
+  std::vector<uint8_t> flat;
+  for (cudf::size_type i = 0; i < n; ++i) {
+    flat.insert(flat.end(), rows[i].begin(), rows[i].end());
+    offsets[i + 1] = static_cast<int32_t>(flat.size());
+  }
+  auto offs =
+    cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end()).release();
+  auto data = cudf::test::fixed_width_column_wrapper<uint8_t>(flat.begin(), flat.end()).release();
+  if (validity.empty()) {
+    return cudf::make_lists_column(n,
+                                   std::move(offs),
+                                   std::move(data),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }
+  auto [mask, null_count] = cudf::test::detail::make_null_mask(validity.begin(), validity.end());
+  return cudf::make_lists_column(n, std::move(offs), std::move(data), null_count, std::move(mask));
+}
+
+// A mutable UINT8 status column holding `values`.
+std::unique_ptr<cudf::column> make_status_rows(std::vector<uint8_t> const& values)
+{
+  return cudf::test::fixed_width_column_wrapper<uint8_t>(values.begin(), values.end()).release();
+}
+
+std::vector<uint8_t> enc_int32_truncated()
+{
+  // An INT32 header with two of its four payload bytes
+  return {make_variant_primitive(variant_primitive_type::INT32), 0x01, 0x02};
+}
+
+std::vector<uint8_t> enc_unknown_primitive()
+{
+  // Type ID 63 is not a VARIANT primitive type
+  return {make_variant_header(variant_basic_type::PRIMITIVE, 63), 0x00};
+}
+
+}  // namespace
+
+struct CastVariantIntegerTest : public cudf::test::BaseFixture {};
+
+TEST_F(CastVariantIntegerTest, EveryWidthDecodesToInt64)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const values = make_value_rows({enc_int8(-5),
+                                       enc_int16(-300),
+                                       enc_int32(70000),
+                                       enc_int64(int64_t{1} << 40),
+                                       enc_int64(std::numeric_limits<int64_t>::min())});
+  auto status       = make_status_buffer(values->size());
+  auto const got    = expns::cast_variant_integer(
+    *values, cudf::data_type{cudf::type_id::INT64}, status->mutable_view(), stream, cmr());
+
+  cudf::test::fixed_width_column_wrapper<int64_t> expected{int64_t{-5},
+                                                           int64_t{-300},
+                                                           int64_t{70000},
+                                                           int64_t{1} << 40,
+                                                           std::numeric_limits<int64_t>::min()};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+  expect_status_values(*status, {ST_SUCCESS, ST_SUCCESS, ST_SUCCESS, ST_SUCCESS, ST_SUCCESS});
+}
+
+TEST_F(CastVariantIntegerTest, NarrowTargetsReportOverflow)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const values = make_value_rows({enc_int8(127),
+                                       enc_int16(128),
+                                       enc_int16(-128),
+                                       enc_int32(-129),
+                                       enc_int64(5),
+                                       enc_int64(int64_t{1} << 40)});
+  auto const cast   = [&](cudf::type_id target) {
+    auto status = make_status_buffer(values->size());
+    auto got    = expns::cast_variant_integer(
+      *values, cudf::data_type{target}, status->mutable_view(), stream, cmr());
+    return std::pair{std::move(got), std::move(status)};
+  };
+
+  {
+    auto const [got, status] = cast(cudf::type_id::INT8);
+    cudf::test::fixed_width_column_wrapper<int8_t> expected{
+      {127, 0, -128, 0, 5, 0}, {true, false, true, false, true, false}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+    expect_status_values(
+      *status, {ST_SUCCESS, ST_OVERFLOW, ST_SUCCESS, ST_OVERFLOW, ST_SUCCESS, ST_OVERFLOW});
+  }
+  {
+    auto const [got, status] = cast(cudf::type_id::INT16);
+    cudf::test::fixed_width_column_wrapper<int16_t> expected{{127, 128, -128, -129, 5, 0},
+                                                             {true, true, true, true, true, false}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+    expect_status_values(*status,
+                         {ST_SUCCESS, ST_SUCCESS, ST_SUCCESS, ST_SUCCESS, ST_SUCCESS, ST_OVERFLOW});
+  }
+  {
+    auto const [got, status] = cast(cudf::type_id::INT32);
+    cudf::test::fixed_width_column_wrapper<int32_t> expected{{127, 128, -128, -129, 5, 0},
+                                                             {true, true, true, true, true, false}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+  }
+  {
+    // Without a status column the overflowing rows are still null
+    auto const got = expns::cast_variant_integer(
+      *values, cudf::data_type{cudf::type_id::INT8}, std::nullopt, stream);
+    EXPECT_EQ(got->null_count(), 3);
+  }
+}
+
+TEST_F(CastVariantIntegerTest, NonIntegerRowsMatchCastVariantStatuses)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::vector<uint8_t>> const rows{enc_null(),
+                                               enc_short_string("12"),
+                                               enc_float64(1.5),
+                                               enc_bool(true),
+                                               enc_decimal4(1234, 2),
+                                               build_sequential_int32_object(1),
+                                               enc_unknown_primitive(),
+                                               {},
+                                               enc_int32_truncated()};
+  auto const values = make_value_rows(rows);
+
+  auto status    = make_status_buffer(values->size());
+  auto const got = expns::cast_variant_integer(
+    *values, cudf::data_type{cudf::type_id::INT64}, status->mutable_view(), stream, cmr());
+  EXPECT_EQ(got->null_count(), values->size());
+  expect_status_values(*status,
+                       {ST_VNULL,
+                        ST_MISMATCH,
+                        ST_MISMATCH,
+                        ST_MISMATCH,
+                        ST_MISMATCH,
+                        ST_MISMATCH,
+                        ST_MALFORMED,
+                        ST_MALFORMED,
+                        ST_MALFORMED});
+
+  // The exact-width cast gives the same statuses for every row but the last, which is an integer:
+  // a truncated INT32 is malformed here but a type mismatch for an INT64 target there
+  auto exact_status = make_status_buffer(values->size());
+  static_cast<void>(expns::cast_variant(
+    *values, cudf::data_type{cudf::type_id::INT64}, exact_status->mutable_view(), stream, cmr()));
+  auto const n = values->size();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(*status, {0, n - 1}).front(),
+                                 cudf::slice(*exact_status, {0, n - 1}).front());
+  expect_status_values(cudf::slice(*exact_status, {n - 1, n}).front(), {ST_MISMATCH});
+}
+
+TEST_F(CastVariantIntegerTest, PriorStatusAndNullRowsArePropagated)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const values =
+    make_value_rows({enc_int8(1), enc_int16(2), enc_int32(3), enc_int64(4), enc_int8(5)},
+                    {true, true, false, true, true});
+  // Row 1 was missing at extraction and row 3 malformed; the cast must not decode them
+  auto status    = make_status_rows({ST_SUCCESS, ST_MISSING, ST_SUCCESS, ST_MALFORMED, ST_SUCCESS});
+  auto const got = expns::cast_variant_integer(
+    *values, cudf::data_type{cudf::type_id::INT32}, status->mutable_view(), stream, cmr());
+
+  cudf::test::fixed_width_column_wrapper<int32_t> expected{{1, 0, 0, 0, 5},
+                                                           {true, false, false, false, true}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+  expect_status_values(*status, {ST_SUCCESS, ST_MISSING, ST_ROW_NULL, ST_MALFORMED, ST_SUCCESS});
+}
+
+TEST_F(CastVariantIntegerTest, AfterGetVariantField)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const keys   = make_numeric_keys(1);
+  auto const meta   = build_metadata(keys);
+  auto const col    = wrap_multi_row_variant(
+    {meta, meta, meta}, {build_sequential_int32_object(1), enc_int8(7), enc_null()});
+
+  auto status = make_status_buffer(3);
+  auto const field =
+    expns::get_variant_field(col, "$." + keys[0], status->mutable_view(), stream, cmr());
+  auto const got = expns::cast_variant_integer(
+    *field, cudf::data_type{cudf::type_id::INT64}, status->mutable_view(), stream, cmr());
+
+  // Row 0 holds the field; rows 1 and 2 are not objects, so the path is missing there
+  EXPECT_EQ(got->size(), 3);
+  EXPECT_EQ(got->null_count(), 2);
+  expect_status_values(*status, {ST_SUCCESS, ST_MISSING, ST_MISSING});
+}
+
+TEST_F(CastVariantIntegerTest, SlicedMultiBlockInput)
+{
+  auto const stream                  = cudf::test::get_default_stream();
+  constexpr cudf::size_type num_rows = 3000;
+  std::vector<std::vector<uint8_t>> rows;
+  std::vector<int64_t> expected_values;
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    switch (i % 4) {
+      case 0: rows.push_back(enc_int8(static_cast<int8_t>(i % 100))); break;
+      case 1: rows.push_back(enc_int16(static_cast<int16_t>(-i))); break;
+      case 2: rows.push_back(enc_int32(i * 1000)); break;
+      default: rows.push_back(enc_int64(int64_t{i} << 33)); break;
+    }
+    expected_values.push_back(i % 4 == 0   ? i % 100
+                              : i % 4 == 1 ? -i
+                              : i % 4 == 2 ? int64_t{i} * 1000
+                                           : int64_t{i} << 33);
+  }
+  auto const values = make_value_rows(rows);
+  auto const sliced = cudf::slice(*values, {1001, 2999}).front();
+  auto const got    = expns::cast_variant_integer(
+    sliced, cudf::data_type{cudf::type_id::INT64}, std::nullopt, stream);
+
+  cudf::test::fixed_width_column_wrapper<int64_t> expected(expected_values.begin() + 1001,
+                                                           expected_values.begin() + 2999);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+}
+
+TEST_F(CastVariantIntegerTest, EmptyInput)
+{
+  auto const values = make_value_rows({});
+  auto status       = make_status_buffer(0);
+  auto const got    = expns::cast_variant_integer(*values,
+                                               cudf::data_type{cudf::type_id::INT16},
+                                               status->mutable_view(),
+                                               cudf::test::get_default_stream(),
+                                               cmr());
+  EXPECT_EQ(got->size(), 0);
+  EXPECT_EQ(got->type().id(), cudf::type_id::INT16);
+}
+
+TEST_F(CastVariantIntegerTest, RejectsInvalidArguments)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const values = make_value_rows({enc_int8(1), enc_int8(2)});
+  for (auto const id : {cudf::type_id::FLOAT64,
+                        cudf::type_id::UINT8,
+                        cudf::type_id::UINT64,
+                        cudf::type_id::STRING,
+                        cudf::type_id::BOOL8,
+                        cudf::type_id::DECIMAL64}) {
+    SCOPED_TRACE(cudf::type_to_name(cudf::data_type{id}));
+    EXPECT_THROW(static_cast<void>(
+                   expns::cast_variant_integer(*values, cudf::data_type{id}, std::nullopt, stream)),
+                 std::invalid_argument);
+  }
+
+  cudf::test::fixed_width_column_wrapper<int32_t> not_a_list{1, 2};
+  EXPECT_THROW(static_cast<void>(expns::cast_variant_integer(
+                 not_a_list, cudf::data_type{cudf::type_id::INT64}, std::nullopt, stream)),
+               std::invalid_argument);
+
+  auto short_status = make_status_buffer(1);
+  EXPECT_THROW(
+    static_cast<void>(expns::cast_variant_integer(
+      *values, cudf::data_type{cudf::type_id::INT64}, short_status->mutable_view(), stream, cmr())),
+    std::invalid_argument);
+}
+
+struct CountVariantStatusesTest : public cudf::test::BaseFixture {};
+
+TEST_F(CountVariantStatusesTest, CountsEveryStatus)
+{
+  auto const status = make_status_rows({ST_SUCCESS,
+                                        ST_SUCCESS,
+                                        ST_MISSING,
+                                        ST_VNULL,
+                                        ST_VNULL,
+                                        ST_OVERFLOW,
+                                        ST_ROW_NULL,
+                                        ST_MALFORMED});
+  auto const counts = expns::count_variant_statuses(*status, cudf::test::get_default_stream());
+  EXPECT_EQ(counts, (std::vector<cudf::size_type>{2, 1, 1, 2, 0, 1, 1, 0}));
+}
+
+TEST_F(CountVariantStatusesTest, MatchesGetVariantFieldStatus)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const keys   = make_numeric_keys(1);
+  auto const meta   = build_metadata(keys);
+  auto const col =
+    wrap_multi_row_variant({meta, meta, meta, meta},
+                           {build_sequential_int32_object(1), enc_int8(7), enc_null(), enc_int8(1)},
+                           {true, true, true, false});
+  auto status = make_status_buffer(4);
+  static_cast<void>(
+    expns::get_variant_field(col, "$." + keys[0], status->mutable_view(), stream, cmr()));
+  auto const counts = expns::count_variant_statuses(*status, stream);
+  EXPECT_EQ(counts, (std::vector<cudf::size_type>{1, 1, 2, 0, 0, 0, 0, 0}));
+}
+
+TEST_F(CountVariantStatusesTest, ManyBlocks)
+{
+  constexpr cudf::size_type num_rows = 1'000'003;
+  std::vector<uint8_t> values(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    values[i] = static_cast<uint8_t>(i % 8);
+  }
+  auto const status = make_status_rows(values);
+  auto const counts = expns::count_variant_statuses(*status, cudf::test::get_default_stream());
+  std::vector<cudf::size_type> expected(8, num_rows / 8);
+  for (cudf::size_type s = 0; s < num_rows % 8; ++s) {
+    ++expected[s];
+  }
+  EXPECT_EQ(counts, expected);
+
+  // A slice counts only its own rows
+  auto const sliced = cudf::slice(*status, {5, 21}).front();
+  EXPECT_EQ(expns::count_variant_statuses(sliced, cudf::test::get_default_stream()),
+            (std::vector<cudf::size_type>{2, 2, 2, 2, 2, 2, 2, 2}));
+}
+
+TEST_F(CountVariantStatusesTest, EmptyInput)
+{
+  auto const status = make_status_rows({});
+  EXPECT_EQ(expns::count_variant_statuses(*status, cudf::test::get_default_stream()),
+            std::vector<cudf::size_type>(8, 0));
+}
+
+TEST_F(CountVariantStatusesTest, RejectsInvalidInput)
+{
+  auto const stream       = cudf::test::get_default_stream();
+  auto const not_a_status = make_status_rows({ST_SUCCESS, 8});
+  EXPECT_THROW(static_cast<void>(expns::count_variant_statuses(*not_a_status, stream)),
+               std::invalid_argument);
+
+  cudf::test::fixed_width_column_wrapper<int8_t> wrong_type{0, 1};
+  EXPECT_THROW(static_cast<void>(expns::count_variant_statuses(wrong_type, stream)),
+               std::invalid_argument);
+
+  cudf::test::fixed_width_column_wrapper<uint8_t> nullable{{0, 1}, {true, false}};
+  EXPECT_THROW(static_cast<void>(expns::count_variant_statuses(nullable, stream)),
+               std::invalid_argument);
+}
+
 CUDF_TEST_PROGRAM_MAIN()
