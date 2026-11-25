@@ -58,7 +58,14 @@ enum class variant_operation_status : uint8_t {
   MALFORMED_VARIANT  = 5,  ///< the VARIANT binary encoding is invalid
   OVERFLOW           = 6,  ///< the value overflows the target numeric type
   INVALID_CONVERSION = 7,  ///< the value cannot be converted to the requested type
+  UNKNOWN_TYPE = 8,  ///< a path step met a primitive whose type ID the caller marked as unknown
 };
+
+/**
+ * @brief The number of `variant_operation_status` values, which are numbered from 0 without gaps.
+ */
+constexpr int num_variant_operation_statuses =
+  static_cast<int>(variant_operation_status::UNKNOWN_TYPE) + 1;
 
 /**
  * @brief Logical type of a VARIANT value as returned by get_variant_type_id.
