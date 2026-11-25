@@ -68,40 +68,9 @@ namespace {
 // The map keeps the child order deterministic across runs
 struct trie_builder_node {
   std::map<std::string, std::size_t> children;
-  bool ends_a_path = false;
-
-  // A prefix is worth caching only if more than one path continues past it, or a path ends there.
-  // Any other prefix is folded into its single descendant's step range
-  [[nodiscard]] bool needs_slot() const { return ends_a_path || children.size() > 1; }
 };
 
-// Emits the slots of `node`'s subtree in pre-order. `pending` holds the steps of the collapsed
-// single-child chain since the last slot, and becomes the next slot's step range. Recursion is as
-// deep as the longest path has steps
-void emit_slots(std::vector<trie_builder_node> const& nodes,
-                std::size_t node,
-                size_type depth,
-                std::vector<std::string>& pending,
-                variant_path_trie& trie,
-                std::vector<size_type>& slot_of_node)
-{
-  // The root is the value blob itself and never becomes a slot
-  bool const is_slot = node != 0 && nodes[node].needs_slot();
-  if (is_slot) {
-    slot_of_node[node] = static_cast<size_type>(trie.slot_depth.size());
-    trie.steps.insert(trie.steps.end(), pending.begin(), pending.end());
-    trie.slot_steps.push_back(static_cast<size_type>(trie.steps.size()));
-    trie.slot_depth.push_back(depth);
-    ++depth;
-  }
-  std::vector<std::string> child_pending;
-  auto& chain = is_slot ? child_pending : pending;
-  for (auto const& [step, child] : nodes[node].children) {
-    chain.push_back(step);
-    emit_slots(nodes, child, depth, chain, trie, slot_of_node);
-    chain.pop_back();
-  }
-}
+[[nodiscard]] bool is_index_step(std::string const& step) { return step.front() == '['; }
 
 }  // namespace
 
@@ -148,7 +117,7 @@ variant_path_trie build_variant_path_trie(std::span<std::string_view const> path
   std::vector<std::size_t> path_end_node(paths.size());
 
   // Merge the paths into the tree, one step at a time, reusing the nodes of any prefix already
-  // inserted. Parsing every path here validates them all before a slot is emitted
+  // inserted. Parsing every path here validates them all before an edge is emitted
   for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
     std::size_t node = 0;
     for (auto const& step : parse_variant_path(paths[path_idx])) {
@@ -162,32 +131,51 @@ variant_path_trie build_variant_path_trie(std::span<std::string_view const> path
         node = new_node;
       }
     }
-    nodes[node].ends_a_path = true;
     path_end_node[path_idx] = node;
   }
 
+  // Number the parents breadth first and emit each parent's edges, key edges before index edges.
+  // `parents` doubles as the breadth-first queue
   variant_path_trie trie;
-  trie.slot_steps.push_back(0);
-  std::vector<size_type> slot_of_node(nodes.size(), -1);
+  std::vector<std::size_t> parents{0};
+  std::vector<size_type> edge_of_node(nodes.size(), -1);
+  trie.parent_edges.push_back(0);
+  for (std::size_t p = 0; p < parents.size(); ++p) {
+    auto const& children = nodes[parents[p]].children;
+    size_type num_keys   = 0;
+    for (bool const index_edges : {false, true}) {
+      for (auto const& [step, child] : children) {
+        if (is_index_step(step) != index_edges) { continue; }
+        num_keys += index_edges ? 0 : 1;
+        edge_of_node[child] = static_cast<size_type>(trie.edge_steps.size());
+        trie.edge_steps.push_back(step);
+        if (nodes[child].children.empty()) {
+          trie.edge_child.push_back(-1);
+        } else {
+          trie.edge_child.push_back(static_cast<size_type>(parents.size()));
+          parents.push_back(child);
+        }
+      }
+    }
+    trie.parent_key_edges.push_back(num_keys);
+    trie.parent_edges.push_back(static_cast<size_type>(trie.edge_steps.size()));
+  }
 
-  std::vector<std::string> pending;
-  emit_slots(nodes, 0, 0, pending, trie, slot_of_node);
-
-  // Invert the path-to-slot mapping into CSR form, counting then filling
-  auto const num_slots = trie.slot_depth.size();
-  trie.path_offsets.assign(num_slots + 1, 0);
+  // Invert the path-to-edge mapping into CSR form, counting then filling
+  auto const num_edges = trie.edge_steps.size();
+  trie.path_offsets.assign(num_edges + 1, 0);
   for (auto const node : path_end_node) {
-    CUDF_EXPECTS(slot_of_node[node] >= 0, "VARIANT path did not reach a trie slot");
-    ++trie.path_offsets[slot_of_node[node] + 1];
+    CUDF_EXPECTS(edge_of_node[node] >= 0, "VARIANT path did not reach a trie edge");
+    ++trie.path_offsets[edge_of_node[node] + 1];
   }
   std::inclusive_scan(
     trie.path_offsets.cbegin(), trie.path_offsets.cend(), trie.path_offsets.begin());
-  // Place each path at its slot's next free position, using a copy of the offsets as cursors
+  // Place each path at its edge's next free position, using a copy of the offsets as cursors
   trie.path_indices.resize(paths.size());
   auto fill_position   = trie.path_offsets;
   size_type path_index = 0;
   for (auto const node : path_end_node) {
-    trie.path_indices[fill_position[slot_of_node[node]]++] = path_index++;
+    trie.path_indices[fill_position[edge_of_node[node]]++] = path_index++;
   }
 
   return trie;

@@ -20,6 +20,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -614,9 +616,7 @@ inline std::vector<std::string> make_numeric_keys(int n)
   std::vector<std::string> out;
   out.reserve(n);
   for (int i = 0; i < n; ++i) {
-    std::array<char, 8> buf{};
-    std::snprintf(buf.data(), buf.size(), "k%02d", i);
-    out.emplace_back(buf.data());
+    out.push_back(std::format("k{:02}", i));
   }
   return out;
 }
@@ -1405,9 +1405,9 @@ TEST_F(GetVariantFieldsTest, DuplicateAndPrefixPaths)
 
 TEST_F(GetVariantFieldsTest, TrieTooLargeForSharedMemory)
 {
-  // Enough paths that the trie arrays no longer fit the shared memory the walk stages them in, so
-  // they are read from global memory instead. The fields that resolve sit at both ends, so the
-  // output mapping is checked across the whole of the larger arrays
+  // Thousands of key children of one object, many more than a walking group has lanes, so they are
+  // resolved in many rounds. The fields that resolve sit at both ends, so the output mapping is
+  // checked across the whole of the larger arrays
   auto paths = std::vector<std::string>{"x", "y", "z"};
   for (int i = 0; i < 4000; ++i) {
     paths.push_back(std::format("$.field_{}", i));
@@ -1418,11 +1418,12 @@ TEST_F(GetVariantFieldsTest, TrieTooLargeForSharedMemory)
 
 TEST_F(GetVariantFieldsTest, WideAndDeepTrieUsesGlobalScratch)
 {
-  // Global scratch over a trie whose slots mostly resolve: a 20-level nest of
-  // single-field objects, where each level is both a requested output and the parent of a sibling
-  // path that misses. Several slots therefore share a depth and each has to find its own parent,
-  // which the chain in LargeMixedInputUsesGlobalScratch cannot check because none of it resolves
-  constexpr int depth = 20;
+  // Global scratch over a tree whose nodes mostly resolve: a 45-level nest of single-field objects,
+  // where each level is both a requested output and the parent of a sibling path that misses. That
+  // is too many parents for the located values to fit in shared memory, and each level has to find
+  // its own parent, which the chain in LargeMixedInputUsesGlobalScratch cannot check because none
+  // of it resolves
+  constexpr int depth = 45;
   auto const keys     = make_numeric_keys(depth + 1);
   auto value          = enc_int32(7);
   for (int level = depth - 1; level >= 0; --level) {
@@ -1463,8 +1464,8 @@ enum class row_kind { NULL_ROW, EMPTY_ROW, ONE_KEY, TWO_KEYS };
 // the valid-row count and the fused copy all span many blocks and bitmask words. The row count is
 // not a multiple of 32, and it exceeds both one counting block's share of a mask and the thread
 // count of the capped global-scratch grid. Every path in `chain` extends `$.k01.k02`, which holds
-// an INT32, so none of them resolves. The paths are listed out of trie order, so outputs are not
-// in slot order
+// an INT32, so none of them resolves. The paths are listed out of tree order, so outputs are not
+// in edge order
 void expect_large_mixed_input(std::vector<std::string> const& chain)
 {
   constexpr cudf::size_type num_rows = 100'003;
@@ -1549,9 +1550,10 @@ TEST_F(GetVariantFieldsTest, LargeMixedInput) { expect_large_mixed_input({}); }
 
 TEST_F(GetVariantFieldsTest, LargeMixedInputUsesGlobalScratch)
 {
-  // A chain deeper than the per-thread stack, so the walk runs on the capped global-scratch grid
+  // A chain of too many parents for their located values to fit in shared memory, so the walk
+  // runs on the capped global-scratch grid
   std::vector<std::string> chain{"$.k01.k02.s0"};
-  for (int i = 1; i < 20; ++i) {
+  for (int i = 1; i < 50; ++i) {
     chain.push_back(std::format("{}.s{}", chain.back(), i));
   }
   expect_large_mixed_input(chain);
@@ -4055,8 +4057,8 @@ TEST_F(ExtractTypedVariantFieldsTest, SingleRowsAndMixedOrder)
 
 TEST_F(ExtractTypedVariantFieldsTest, ManyPathsAndDeepTrie)
 {
-  // Enough paths that the trie is staged in global memory, a chain deeper than the walk's
-  // per-thread stack, and shared prefixes
+  // Thousands of key children of one object, a chain of 20 parents (their located values still
+  // fit in shared memory), and shared prefixes
   auto const col = make_fused_input(2'000);
   std::vector<std::string> paths;
   std::vector<cudf::data_type> types;
@@ -4243,7 +4245,8 @@ TEST_F(ExtractTypedVariantFieldsTest, UnknownTypeMaskAtEveryDepth)
                                           rows,
                                           {true, true, true, true, true, true, true, true, false});
 
-  // The trie shares "a", "o.x" and "arr" between paths, and "arr[1].b" is one slot of two steps
+  // The tree shares "a", "o.x" and "arr" between paths, and "arr[1].b" passes through a node that
+  // is no path's end
   std::vector<std::string_view> const paths{
     "a", "a.b", "a.b.c", "o.x", "o.x.y", "o.x[0]", "arr[0]", "arr[0].b", "arr[1].b", "$[0]"};
 
@@ -4329,6 +4332,535 @@ TEST_F(ExtractTypedVariantFieldsTest, UnknownTypeMaskOnLargeInput)
     }
   }
   EXPECT_GT(changed, 0u);
+}
+
+// Object lookup must give Spark's answer (`Variant.getFieldByKey`): a linear scan, first match
+// wins, below 32 fields; Spark's binary search from 32 fields on; keys compared as Java strings;
+// and MALFORMED_VARIANT wherever Spark's `getMetadataKey` throws on a field id it reads.
+
+namespace {
+
+// A row of a hand-built VARIANT: metadata and value bytes
+struct variant_row {
+  std::vector<uint8_t> meta;
+  std::vector<uint8_t> value;
+};
+
+// Object value with 1-byte field ids and 2-byte offsets; field `i` has id `ids[i]` and value
+// `values[i]`, laid out in slot order
+std::vector<uint8_t> build_object(std::vector<int> const& ids,
+                                  std::vector<std::vector<uint8_t>> const& values)
+{
+  CUDF_EXPECTS(ids.size() == values.size() && ids.size() < 256, "bad test object");
+  // basic type object, field_offset_size - 1 = 1, field_id_size - 1 = 0, not large
+  std::vector<uint8_t> out{static_cast<uint8_t>(0x02 | (0x01 << 2)),
+                           static_cast<uint8_t>(ids.size())};
+  for (auto const id : ids) {
+    out.push_back(static_cast<uint8_t>(id));
+  }
+  uint32_t offset = 0;
+  for (auto const& v : values) {
+    append_le(out, offset, 2);
+    offset += v.size();
+  }
+  append_le(out, offset, 2);
+  for (auto const& v : values) {
+    out.insert(out.end(), v.begin(), v.end());
+  }
+  return out;
+}
+
+// Array value with 2-byte offsets
+std::vector<uint8_t> build_array(std::vector<std::vector<uint8_t>> const& elements)
+{
+  std::vector<uint8_t> out{static_cast<uint8_t>(0x03 | (0x01 << 2)),
+                           static_cast<uint8_t>(elements.size())};
+  uint32_t offset = 0;
+  for (auto const& e : elements) {
+    append_le(out, offset, 2);
+    offset += e.size();
+  }
+  append_le(out, offset, 2);
+  for (auto const& e : elements) {
+    out.insert(out.end(), e.begin(), e.end());
+  }
+  return out;
+}
+
+// UTF-16 code units of valid UTF-8, as Java holds the string
+std::u16string to_utf16(std::string_view s)
+{
+  std::u16string out;
+  for (std::size_t i = 0; i < s.size();) {
+    auto const c = static_cast<uint8_t>(s[i]);
+    uint32_t cp  = 0;
+    int extra    = 0;
+    if (c < 0x80) {
+      cp = c;
+    } else if (c < 0xE0) {
+      cp = c & 0x1F, extra = 1;
+    } else if (c < 0xF0) {
+      cp = c & 0x0F, extra = 2;
+    } else {
+      cp = c & 0x07, extra = 3;
+    }
+    for (int k = 1; k <= extra; ++k) {
+      cp = (cp << 6) | (static_cast<uint8_t>(s[i + k]) & 0x3F);
+    }
+    i += extra + 1;
+    if (cp >= 0x10000) {
+      cp -= 0x10000;
+      out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+      out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    } else {
+      out.push_back(static_cast<char16_t>(cp));
+    }
+  }
+  return out;
+}
+
+// Reference: Spark's getFieldByKey over a top-level object whose dictionary keys are valid UTF-8
+// and whose field values are INT8, giving the walk's status and the located value
+std::pair<uint8_t, int64_t> spark_lookup(variant_row const& row, std::string const& key)
+{
+  auto const& meta  = row.meta;
+  auto const& value = row.value;
+  int const meta_w  = ((meta[0] >> 6) & 3) + 1;
+  auto const read   = [](std::vector<uint8_t> const& b, std::size_t pos, int w) {
+    uint32_t v = 0;
+    for (int i = 0; i < w; ++i) {
+      v |= static_cast<uint32_t>(b.at(pos + i)) << (8 * i);
+    }
+    return v;
+  };
+  auto const dict_size = read(meta, 1, meta_w);
+  auto const get_key   = [&](uint32_t id) -> std::optional<std::string> {
+    if (id >= dict_size) { return std::nullopt; }
+    auto const start = 1 + (dict_size + 2) * meta_w;
+    auto const s     = read(meta, 1 + (id + 1) * meta_w, meta_w);
+    auto const e     = read(meta, 1 + (id + 2) * meta_w, meta_w);
+    return std::string(meta.begin() + start + s, meta.begin() + start + e);
+  };
+  int const id_w   = ((value[0] >> 4) & 3) + 1;
+  int const off_w  = ((value[0] >> 2) & 3) + 1;
+  auto const n     = value[1];
+  auto const ids   = std::size_t{2};
+  auto const offs  = ids + n * id_w;
+  auto const data  = offs + (n + 1) * off_w;
+  auto const found = [&](uint32_t slot) {
+    auto const offset = read(value, offs + slot * off_w, off_w);
+    return std::pair<uint8_t, int64_t>{ST_SUCCESS,
+                                       static_cast<int8_t>(value.at(data + offset + 1))};
+  };
+  if (n < 32) {
+    for (uint32_t i = 0; i < n; ++i) {
+      auto const k = get_key(read(value, ids + i * id_w, id_w));
+      if (!k.has_value()) { return {ST_MALFORMED, 0}; }
+      if (*k == key) { return found(i); }
+    }
+  } else {
+    auto const target = to_utf16(key);
+    int low = 0, high = n - 1;
+    while (low <= high) {
+      int const mid = static_cast<int>((static_cast<unsigned>(low) + high) >> 1);
+      auto const k  = get_key(read(value, ids + mid * id_w, id_w));
+      if (!k.has_value()) { return {ST_MALFORMED, 0}; }
+      auto const cmp = to_utf16(*k).compare(target);
+      if (cmp < 0) {
+        low = mid + 1;
+      } else if (cmp > 0) {
+        high = mid - 1;
+      } else {
+        return found(mid);
+      }
+    }
+  }
+  return {ST_MISSING, 0};
+}
+
+std::vector<uint8_t> statuses_of(cudf::column_view const& status)
+{
+  auto const host = cudf::test::to_host<uint8_t>(status).first;
+  return {host.begin(), host.end()};
+}
+
+/**
+ * @brief Checks that both batched APIs give each (path, row) the expected status, and the expected
+ * INT8 value where it is SUCCESS. `expected[p][row]` is {status, value}.
+ */
+void expect_lookup(std::vector<variant_row> const& rows,
+                   std::vector<std::string> const& paths,
+                   std::vector<std::vector<std::pair<uint8_t, int64_t>>> const& expected)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::vector<uint8_t>> metas, values;
+  for (auto const& r : rows) {
+    metas.push_back(r.meta);
+    values.push_back(r.value);
+  }
+  auto const col = wrap_multi_row_variant(metas, values);
+  std::vector<std::string_view> const views(paths.begin(), paths.end());
+
+  // get_variant_fields: raw bytes and walk statuses
+  status_buffers status{paths.size(), static_cast<cudf::size_type>(rows.size())};
+  auto const raw = expns::get_variant_fields(col, views, status.views, stream);
+
+  // extract_typed_variant_fields: decoded values, final statuses and counts
+  expns::extract_variant_fields_options options;
+  options.any_width_integer.assign(paths.size(), true);
+  options.return_statuses = true;
+  auto const typed        = expns::extract_typed_variant_fields(
+    col,
+    views,
+    std::vector<cudf::data_type>(paths.size(), cudf::data_type{cudf::type_id::INT64}),
+    options,
+    stream);
+
+  for (std::size_t p = 0; p < paths.size(); ++p) {
+    SCOPED_TRACE("path: " + paths[p]);
+    std::vector<uint8_t> want_status;
+    std::vector<int64_t> want_value;
+    std::vector<bool> want_valid;
+    for (auto const& [st, v] : expected[p]) {
+      want_status.push_back(st);
+      want_value.push_back(st == ST_SUCCESS ? v : 0);
+      want_valid.push_back(st == ST_SUCCESS);
+    }
+    EXPECT_EQ(statuses_of(*status.columns[p]), want_status);
+    EXPECT_EQ(statuses_of(*typed.statuses[p]), want_status);
+    for (std::size_t s = 0; s < typed.status_counts[p].size(); ++s) {
+      EXPECT_EQ(typed.status_counts[p][s],
+                std::count(want_status.begin(), want_status.end(), static_cast<uint8_t>(s)));
+    }
+    cudf::test::fixed_width_column_wrapper<int64_t> const want(
+      want_value.begin(), want_value.end(), want_valid.begin());
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(typed.columns->get_column(static_cast<cudf::size_type>(p)),
+                                        want);
+    auto const cast =
+      expns::cast_variant_integer(raw->get_column(static_cast<cudf::size_type>(p)).view(),
+                                  cudf::data_type{cudf::type_id::INT64},
+                                  std::nullopt,
+                                  stream);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*cast, want);
+  }
+  // The batched walk must also agree with the single-path API
+  expect_matches_looped_get(col, paths);
+}
+
+// The exact bytes of the customer probes (cudf-spark #25454): dictionary id 0 is "id"
+std::vector<uint8_t> const probe_one_key{1, 1, 0, 2, 'i', 'd'};
+// Dictionary ids 0 and 1 are "aa" and "id"
+std::vector<uint8_t> const probe_two_keys{1, 2, 0, 2, 4, 'a', 'a', 'i', 'd'};
+// Two fields with ids `first` and `second`, offsets 0, 2, 4, and INT8 values 7 and 8
+std::vector<uint8_t> probe_object(uint8_t first, uint8_t second)
+{
+  return {2, 2, first, second, 0, 2, 4, 12, 7, 12, 8};
+}
+
+// An object of `n` fields over the sorted dictionary k00.., field `i` holding INT8 `i`, with the
+// field ids of `overrides` replaced
+variant_row numbered_object(int n, std::vector<std::pair<int, int>> const& overrides = {})
+{
+  std::vector<int> ids(n);
+  std::vector<std::vector<uint8_t>> values;
+  for (int i = 0; i < n; ++i) {
+    ids[i] = i;
+    values.push_back(enc_int8(static_cast<int8_t>(i)));
+  }
+  for (auto const& [slot, id] : overrides) {
+    ids[slot] = id;
+  }
+  return {build_metadata(make_numeric_keys(n), /*sorted=*/true), build_object(ids, values)};
+}
+
+using lookup_result = std::pair<uint8_t, int64_t>;
+lookup_result const malformed{ST_MALFORMED, 0};
+lookup_result const missing{ST_MISSING, 0};
+lookup_result value_of(int64_t v) { return {ST_SUCCESS, v}; }
+
+}  // namespace
+
+struct SparkExactLookupTest : public cudf::test::BaseFixture {};
+
+TEST_F(SparkExactLookupTest, CustomerProbes)
+{
+  std::vector<variant_row> const rows{
+    {probe_one_key, probe_object(127, 0)},   // original_invalid_id_missing
+    {probe_two_keys, probe_object(127, 1)},  // invalid_id_missing, all_native_success_invalid_id
+    {probe_two_keys, probe_object(0, 1)},    // wellformed_missing, wellformed_present
+    {probe_two_keys, probe_object(1, 0)},    // unsorted_present
+  };
+  expect_lookup(rows,
+                {"$.z", "$.id", "$.aa"},
+                {
+                  // $.z: an invalid id is scanned before the key is found absent
+                  {malformed, malformed, missing, missing},
+                  // $.id: slot 0's invalid id is read before slot 1 matches; with unsorted ids
+                  // the scan still finds "id" in slot 0
+                  {malformed, malformed, value_of(8), value_of(7)},
+                  // $.aa: the first row's dictionary has no "aa"; in the unsorted row it is slot 1
+                  {malformed, malformed, value_of(7), value_of(8)},
+                });
+}
+
+TEST_F(SparkExactLookupTest, InvalidIdAfterMatchIsNotRead)
+{
+  // The linear scan stops at the match, so an invalid id after it is never read
+  std::vector<variant_row> const rows{{probe_two_keys, probe_object(1, 127)},
+                                      {probe_two_keys, probe_object(0, 127)}};
+  expect_lookup(rows, {"$.id", "$.aa"}, {{value_of(7), malformed}, {malformed, value_of(7)}});
+}
+
+TEST_F(SparkExactLookupTest, DuplicateKeysFirstMatchWins)
+{
+  // The dictionary holds "a" twice, and the object uses both ids, or one id twice
+  auto const meta = build_metadata({"a", "a", "b"});
+  std::vector<variant_row> const rows{
+    {meta, build_object({0, 1, 2}, {enc_int8(1), enc_int8(2), enc_int8(3)})},
+    {meta, build_object({1, 0, 2}, {enc_int8(4), enc_int8(5), enc_int8(6)})},
+    {meta, build_object({2, 2}, {enc_int8(7), enc_int8(8)})},
+  };
+  expect_lookup(rows,
+                {"$.a", "$.b"},
+                {{value_of(1), value_of(4), missing}, {value_of(3), value_of(6), value_of(7)}});
+}
+
+TEST_F(SparkExactLookupTest, LinearBinaryThreshold)
+{
+  // 31 fields are scanned: an invalid id in any slot before the match, or anywhere when the key is
+  // absent, is malformed. 32 and 33 fields are binary searched: only the probed slots are read.
+  // The first probe is slot 15 of 32 and slot 16 of 33
+  std::vector<variant_row> const rows{
+    numbered_object(31, {{0, 200}}),   // invalid id before every match
+    numbered_object(31, {{30, 200}}),  // invalid id after k05's match
+    numbered_object(32, {{0, 200}}),   // invalid id in a slot no probe for k05 or k20 reads
+    numbered_object(32, {{15, 200}}),  // invalid id in the first probe
+    numbered_object(33, {{16, 200}}),  // invalid id in the first probe
+    numbered_object(33, {{32, 200}}),  // invalid id in a slot only a search for k32 reads
+  };
+  expect_lookup(rows,
+                {"$.k05", "$.k20", "$.zz"},
+                {
+                  {malformed, value_of(5), value_of(5), malformed, malformed, value_of(5)},
+                  {malformed, value_of(20), value_of(20), malformed, malformed, value_of(20)},
+                  // "zz" sorts after every key: 32 fields probe 15, 23, 27, 29, 30, 31
+                  {malformed, malformed, missing, malformed, malformed, malformed},
+                });
+}
+
+TEST_F(SparkExactLookupTest, UnsortedIdsAtThreshold)
+{
+  // Field ids in descending key order: the scan of 31 fields finds every key, while Spark's binary
+  // search over 32 fields only finds the keys its probes happen to meet
+  auto reversed = [](int n) {
+    std::vector<int> ids(n);
+    std::vector<std::vector<uint8_t>> values;
+    for (int i = 0; i < n; ++i) {
+      ids[i] = n - 1 - i;
+      values.push_back(enc_int8(static_cast<int8_t>(n - 1 - i)));
+    }
+    return variant_row{build_metadata(make_numeric_keys(n), true), build_object(ids, values)};
+  };
+  std::vector<variant_row> const rows{reversed(31), reversed(32), reversed(33)};
+  std::vector<std::string> paths;
+  for (int k = 0; k < 33; k += 4) {
+    paths.push_back(std::format("$.k{:02}", k));
+  }
+  std::vector<std::vector<lookup_result>> expected;
+  for (auto const& path : paths) {
+    std::vector<lookup_result> per_row;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      per_row.push_back(spark_lookup(rows[r], path.substr(2)));
+    }
+    expected.push_back(per_row);
+  }
+  // Row 0 is a linear scan, which finds every key it holds
+  EXPECT_EQ(expected[0][0], value_of(0));
+  EXPECT_EQ(expected[8][0], missing);  // k32 is not in 31 fields
+  expect_lookup(rows, paths, expected);
+}
+
+TEST_F(SparkExactLookupTest, Utf16OrderAtBinarySearch)
+{
+  // Spark sorts fields by Java String order, UTF-16 code units: U+1F600 (a surrogate pair) sorts
+  // below U+FF21, although its UTF-8 lead byte F0 is above EF. A byte-order binary search misses
+  // one of them
+  std::string const smile   = "\xF0\x9F\x98\x80";  // U+1F600
+  std::string const wide    = "\xEF\xBC\xA1";      // U+FF21
+  std::string const e_acute = "\xC3\xA9";          // U+00E9
+  for (int n : {31, 32, 40}) {
+    SCOPED_TRACE(std::format("fields: {}", n));
+    auto keys = make_numeric_keys(n - 3);
+    keys.push_back(e_acute);
+    keys.push_back(smile);
+    keys.push_back(wide);
+    std::vector<int> ids(n);
+    std::vector<std::vector<uint8_t>> values;
+    for (int i = 0; i < n; ++i) {
+      ids[i] = i;
+      values.push_back(enc_int8(static_cast<int8_t>(i)));
+    }
+    std::vector<variant_row> const rows{{build_metadata(keys), build_object(ids, values)}};
+    std::vector<std::string> const paths{
+      "$." + smile, "$." + wide, "$." + e_acute, "$.k00", "$." + smile + "x"};
+    expect_lookup(
+      rows,
+      paths,
+      {{value_of(n - 2)}, {value_of(n - 1)}, {value_of(n - 3)}, {value_of(0)}, {missing}});
+  }
+}
+
+TEST_F(SparkExactLookupTest, InvalidUtf8DictionaryKeys)
+{
+  // Java decodes an invalid key with U+FFFD in place of each bad sequence. A key without U+FFFD
+  // cannot equal it, so a scan passes over it; whether it equals a key with U+FFFD, or where it
+  // sorts among non-ASCII characters, needs Java's replacement, so those lookups are malformed
+  // (the caller's CPU fallback then decides)
+  std::string const replacement = "\xEF\xBF\xBD";
+  std::string const e_acute     = "\xC3\xA9";
+  auto const small_meta         = build_metadata({std::string{"\xFF"}, "b"});
+  std::vector<variant_row> rows{
+    {small_meta, build_object({0, 1}, {enc_int8(1), enc_int8(2)})},
+  };
+  // 32 fields whose first probe (slot 15) is "k15" and a truncated U+00E9
+  auto keys = make_numeric_keys(32);
+  keys[15]  = "k15\xC3";
+  std::vector<int> ids(32);
+  std::vector<std::vector<uint8_t>> values;
+  for (int i = 0; i < 32; ++i) {
+    ids[i] = i;
+    values.push_back(enc_int8(static_cast<int8_t>(i)));
+  }
+  rows.push_back({build_metadata(keys), build_object(ids, values)});
+  expect_lookup(rows,
+                {"$.b", "$." + replacement, "$.k15", "$.k30", "$.k155", "$.k15" + e_acute},
+                {
+                  {value_of(2), missing},
+                  // Scanning: "\xFF" may decode to the key. Searching: 'k' sorts below U+FFFD
+                  {malformed, missing},
+                  // "k15" is a proper prefix of the probe: decided without decoding
+                  {missing, missing},
+                  // An ASCII difference: decided
+                  {missing, value_of(30)},
+                  // The probe's invalid byte against '5': decided, it decodes above U+007F
+                  {missing, missing},
+                  // The probe stops inside the key's U+00E9: undecided
+                  {missing, malformed},
+                });
+}
+
+TEST_F(SparkExactLookupTest, NestedPathsAndArrays)
+{
+  // {"a": {"x": 1, "id": 2}, "arr": [{"id": 3}, {"bad": 4, "id": 5}], "b": {"z": 6}} with the inner
+  // objects' ids unsorted, and one inner object holding an invalid id before "id"
+  auto const meta = build_metadata({"a", "arr", "b", "id", "x", "z", "bad"});
+  auto const a    = build_object({3, 4}, {enc_int8(2), enc_int8(1)});
+  auto const arr  = build_array(
+    {build_object({3}, {enc_int8(3)}), build_object({99, 3}, {enc_int8(4), enc_int8(5)})});
+  auto const b = build_object({5}, {enc_int8(6)});
+  std::vector<variant_row> const rows{
+    {meta, build_object({1, 0, 2}, {arr, a, b})},
+    {meta, build_object({0, 99}, {a, b})},
+  };
+  expect_lookup(rows,
+                {"$.a.id", "$.a.x", "$.arr[0].id", "$.arr[1].id", "$.arr[2].id", "$.b.z", "$.a.z"},
+                {
+                  // Row 1's root holds an invalid id after "a", so only "a" is found there
+                  {value_of(2), value_of(2)},
+                  {value_of(1), value_of(1)},
+                  {value_of(3), malformed},
+                  {malformed, malformed},
+                  {missing, malformed},
+                  {value_of(6), malformed},
+                  {missing, missing},
+                });
+}
+
+TEST_F(SparkExactLookupTest, VariantConstructorChecks)
+{
+  // Spark's Variant constructor rejects metadata of another version before any step, whatever
+  // the path
+  auto const arr = build_array({enc_int8(1), enc_int8(2)});
+  std::vector<variant_row> const rows{{{0x01, 0x00, 0x00}, arr}, {{0x02, 0x00, 0x00}, arr}};
+  expect_lookup(rows, {"$[0]", "$[1]"}, {{value_of(1), malformed}, {value_of(2), malformed}});
+}
+
+TEST_F(SparkExactLookupTest, RandomObjectsMatchSpark)
+{
+  // Random objects around the threshold: sorted, shuffled, duplicate and out-of-range field ids,
+  // over dictionaries with multi-byte keys, against the reference implementation of Spark's lookup
+  std::mt19937 rng(25454);
+  std::vector<std::string> const alphabet{
+    "a", "b", "z", "\xC3\xA9", "\xEF\xBC\xA1", "\xF0\x9F\x98\x80"};
+  auto random_key = [&] {
+    std::string k;
+    auto const len = 1 + rng() % 3;
+    for (std::size_t i = 0; i < len; ++i) {
+      k += alphabet[rng() % alphabet.size()];
+    }
+    return k;
+  };
+  std::vector<std::string> paths;
+  std::vector<std::string> path_keys;
+  for (int i = 0; i < 24; ++i) {
+    path_keys.push_back(random_key());
+    paths.push_back("$." + path_keys.back());
+  }
+  std::vector<variant_row> rows;
+  for (int r = 0; r < 3000; ++r) {
+    auto const n = static_cast<int>(rng() % 6 == 0 ? rng() % 64 : 26 + rng() % 12);
+    std::vector<std::string> keys;
+    for (int i = 0; i < n + 3; ++i) {
+      keys.push_back(i < static_cast<int>(path_keys.size()) && rng() % 2
+                       ? path_keys[rng() % path_keys.size()]
+                       : random_key());
+    }
+    // Field slots in UTF-16 key order, as Spark writes them
+    std::vector<int> ids(n);
+    for (int i = 0; i < n; ++i) {
+      ids[i] = static_cast<int>(rng() % keys.size());
+    }
+    std::stable_sort(
+      ids.begin(), ids.end(), [&](int x, int y) { return to_utf16(keys[x]) < to_utf16(keys[y]); });
+    switch (rng() % 5) {
+      case 0: std::shuffle(ids.begin(), ids.end(), rng); break;
+      case 1:
+        if (n > 0) { ids[rng() % n] = 200 + static_cast<int>(rng() % 50); }
+        break;
+      case 2:
+        if (n > 1) { ids[rng() % n] = ids[rng() % n]; }
+        break;
+      default: break;
+    }
+    std::vector<std::vector<uint8_t>> values;
+    for (int i = 0; i < n; ++i) {
+      values.push_back(enc_int8(static_cast<int8_t>(rng() % 120)));
+    }
+    rows.push_back({build_metadata(keys), build_object(ids, values)});
+  }
+  std::vector<std::vector<lookup_result>> expected;
+  for (auto const& key : path_keys) {
+    std::vector<lookup_result> per_row;
+    for (auto const& row : rows) {
+      per_row.push_back(row.value[1] == 0 ? missing : spark_lookup(row, key));
+    }
+    expected.push_back(per_row);
+  }
+  expect_lookup(rows, paths, expected);
+}
+
+TEST_F(SparkExactLookupTest, ManyKeyChildrenOfSmallObjects)
+{
+  // More key children than a walking group has lanes, over objects below the threshold, so the
+  // children are finished in several rounds
+  auto const row = numbered_object(20, {{19, 250}});
+  std::vector<std::string> paths;
+  std::vector<std::vector<lookup_result>> expected;
+  for (int k = 0; k < 22; ++k) {
+    paths.push_back(std::format("$.k{:02}", k));
+    expected.push_back({k < 19 ? value_of(k) : malformed});
+  }
+  expect_lookup({row}, paths, expected);
 }
 
 CUDF_TEST_PROGRAM_MAIN()
