@@ -255,6 +255,15 @@ namespace io::parquet::experimental {
   cudf::memory_resources mr                     = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief How Spark's TRY cast to `STRING` prints a value stored as `DOUBLE` or `FLOAT`, for
+ * `extract_variant_fields_options::spark_float_to_string`.
+ */
+enum class spark_float_to_string_format : uint8_t {
+  NONE,    ///< Not converted: such a row stays `TYPE_MISMATCH`
+  JAVA17,  ///< As Java 17's `Double.toString` and `Float.toString`, which Spark uses on Java 17-18
+};
+
+/**
  * @brief Options for `extract_typed_variant_fields`.
  */
 struct extract_variant_fields_options {
@@ -288,13 +297,15 @@ struct extract_variant_fields_options {
    *   exactly halfway between two `FLOAT32` values; booleans as 1 or 0;
    * - to `STRING`: booleans (`true`, `false`), integers (`Long.toString`), decimals as Spark's
    *   cast prints them in `try_variant_get` (the plain digits of the value with its trailing
-   *   fractional zeros dropped, never in scientific notation: `0.0000001`, `100`, `1.5`), and
-   *   UUIDs in their canonical lowercase 8-4-4-4-12 form;
+   *   fractional zeros dropped, never in scientific notation: `0.0000001`, `100`, `1.5`), UUIDs
+   *   in their canonical lowercase 8-4-4-4-12 form, and `DOUBLE` and `FLOAT` as
+   *   `spark_float_to_string` says;
    * - to a Spark decimal target (`spark_decimal_precisions`): integers and booleans (1 or 0),
    *   exactly, or `OVERFLOW` when the value needs more digits than the target's precision.
    *
-   * Other stored types, decimals outside the ranges above, `DOUBLE` and `FLOAT` to `STRING` and to
-   * decimals, and dates and timestamps are not converted and keep `TYPE_MISMATCH`.
+   * Other stored types, decimals outside the ranges above, `DOUBLE` and `FLOAT` to decimals (and
+   * to `STRING` unless `spark_float_to_string` is set), and dates and timestamps are not converted
+   * and keep `TYPE_MISMATCH`.
    */
   std::vector<bool> spark_try_cast{};
   /**
@@ -312,6 +323,21 @@ struct extract_variant_fields_options {
    * path is also flagged in `spark_try_cast` and it is an integer or a boolean.
    */
   std::vector<int32_t> spark_decimal_precisions{};
+  /**
+   * @brief How a path flagged in `spark_try_cast` whose desired type is `STRING` converts a value
+   * stored as `DOUBLE` or `FLOAT`. `NONE`, the default, leaves such a row `TYPE_MISMATCH`.
+   *
+   * `JAVA17` gives the text that Spark's cast prints when it runs on Java 17 or 18:
+   * `Double.toString` of a `DOUBLE` and `Float.toString` of a `FLOAT` (which works on the value's
+   * own 24-bit significand, so it differs from `Double.toString` of the widened value), as Java
+   * 17's `FloatingDecimal` computes them. Its digits are not always the shortest that round-trip
+   * (`1.23456789012345664E17`, `1.23456792E8`, `4.9E-324`); the value is in plain notation when
+   * 10^-3 <= |v| < 10^7 (`0.001`, `1234567.0`) and in `d.dddE[-]n` notation otherwise, with at
+   * least one digit after the point, and `-0.0`, `NaN`, `Infinity` and `-Infinity` are kept.
+   * Java 19 and later print the shortest digits instead (JDK-4511638), so this must not be used
+   * for Spark running on them. A truncated payload is `MALFORMED_VARIANT`.
+   */
+  spark_float_to_string_format spark_float_to_string{spark_float_to_string_format::NONE};
   /**
    * @brief Primitive type IDs (`variant_primitive_type` values, or any other 6-bit ID) that a
    * path may not step through. Bit `i` set means a path step, that is any step but the last,
@@ -417,7 +443,8 @@ struct extracted_variant_fields {
  *              overlapping paths are allowed
  * @param desired_types Target type of each path's output column; parallels `paths` (see
  *                      `cast_variant` for the supported types)
- * @param options Per-path integer decoding, the unknown type IDs, and whether to return statuses
+ * @param options Per-path integer decoding, Spark's TRY cast and decimal types, how `DOUBLE` and
+ *                `FLOAT` values are printed, the unknown type IDs, and whether to return statuses
  *                and source types
  * @param stream CUDA stream
  * @param mr Memory resources used for the returned columns and temporary allocations
@@ -428,8 +455,9 @@ struct extracted_variant_fields {
  *         differ in size, if a desired type is unsupported, if `options.any_width_integer` is
  *         neither empty nor one flag per path or sets a flag for a type that is not a signed
  *         integer, if `options.spark_try_cast` is neither empty nor one flag per path or sets
- *         a flag for a type it does not convert to, or if `options.spark_decimal_precisions` is
- *         neither empty nor one entry per path or holds an invalid precision for its type
+ *         a flag for a type it does not convert to, if `options.spark_decimal_precisions` is
+ *         neither empty nor one entry per path or holds an invalid precision for its type, or if
+ *         `options.spark_float_to_string` is not one of its enumerators
  * @throws std::overflow_error if a string path's total bytes exceed the `size_type` limit
  */
 [[nodiscard]] extracted_variant_fields extract_typed_variant_fields(

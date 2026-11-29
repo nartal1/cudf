@@ -4037,4 +4037,224 @@ public class VariantUtilsTest extends CudfTestBase {
       assertTypedMatchesStaged(variant, paths, types, anyWidth);
     }
   }
+
+  @Test
+  void typedMultiFieldSparkFloatToStringJava17() {
+    // The texts are those of Java 17's Double.toString / Float.toString (OpenJDK 17.0.2), which
+    // Spark 4.1.1 on Java 17 prints for try_variant_get(v, '$', 'string')
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    List<List<Byte>> leaves = Arrays.asList(
+        VariantEncoder.float64(1.23456789012345664E17),
+        VariantEncoder.float64(Double.MIN_VALUE),
+        VariantEncoder.float64(-0.0),
+        VariantEncoder.float64(Double.NaN),
+        VariantEncoder.float64(Double.NEGATIVE_INFINITY),
+        VariantEncoder.float64(1.0E7),
+        VariantEncoder.float64(9999999.999999998),
+        VariantEncoder.float64(0.001),
+        VariantEncoder.float64(9.999999999999998E-4),
+        VariantEncoder.float64(2.0E-3),
+        VariantEncoder.float64(100.0),
+        VariantEncoder.float64(Double.MAX_VALUE),
+        VariantEncoder.float32(1.23456792E8f),
+        VariantEncoder.float32(Float.MIN_VALUE),
+        VariantEncoder.float32(1.0E10f),
+        VariantEncoder.float32(0.1f),
+        VariantEncoder.float32(Float.POSITIVE_INFINITY),
+        VariantEncoder.float32(-1.5f),
+        VariantEncoder.int64(42),
+        VariantEncoder.decimal4(12345, 2),
+        VariantEncoder.string("s"),
+        // A DOUBLE whose payload is cut short
+        VariantEncoder.float64(1.5).subList(0, 5));
+    List<StructData> rows = new ArrayList<>();
+    for (List<Byte> leaf : leaves) {
+      rows.add(variant(encoder.metadata(), encoder.object(fields(field("a", leaf)))));
+    }
+    rows.add(null);
+    rows.add(variant(encoder.metadata(),
+        encoder.object(fields(field("b", VariantEncoder.int8(1))))));
+    String[] paths = {"a", "a", "a"};
+    DType[] types = {DType.STRING, DType.STRING, DType.INT64};
+    VariantOperationStatus ok = VariantOperationStatus.SUCCESS;
+    VariantOperationStatus tm = VariantOperationStatus.TYPE_MISMATCH;
+    VariantOperationStatus bad = VariantOperationStatus.MALFORMED_VARIANT;
+    VariantOperationStatus rowNull = VariantOperationStatus.ROW_NULL;
+    VariantOperationStatus missing = VariantOperationStatus.MISSING_PATH;
+    VariantOperationStatus ovf = VariantOperationStatus.OVERFLOW;
+    int none = VariantOperationResult.NO_SOURCE_TYPE;
+    int dbl = VariantLogicalType.DOUBLE_VALUE.getNativeId();
+    int flt = VariantLogicalType.FLOAT_VALUE.getNativeId();
+    VariantUtils.TypedExtractOptions java17 = VariantUtils.TypedExtractOptions.builder()
+        .withSparkTryCast(new boolean[] {true, false, true})
+        .withSparkFloatToString(VariantUtils.SparkFloatToString.JAVA17)
+        .withStatus(true)
+        .withSourceTypes(true)
+        .build();
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, rows.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(variant, paths, types, java17));
+         CloseableArray<VariantOperationResult> old = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(variant, paths, types, null,
+                 new boolean[] {true, false, true}, null, 0, true, true));
+         ColumnVector strings = ColumnVector.fromStrings(
+             "1.23456789012345664E17", "4.9E-324", "-0.0", "NaN", "-Infinity", "1.0E7",
+             "9999999.999999998", "0.001", "9.999999999999998E-4", "0.002", "100.0",
+             "1.7976931348623157E308", "1.23456792E8", "1.4E-45", "1.0E10", "0.1", "Infinity",
+             "-1.5", "42", "123.45", "s", null, null, null);
+         ColumnVector stringStatus = statuses(
+             ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+             bad, rowNull, missing);
+         ColumnVector oldStringStatus = statuses(
+             tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, ok, ok, ok,
+             bad, rowNull, missing);
+         ColumnVector unflaggedStatus = statuses(
+             tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, tm, ok,
+             bad, rowNull, missing)) {
+      VariantOperationResult flagged = got.get(0);
+      assertColumnsAreEqual(strings, flagged.getValue());
+      assertStatusColumnsAreEqual(stringStatus, flagged.getStatus());
+      assertArrayEquals(VariantUtils.countVariantStatuses(stringStatus),
+          flagged.getStatusCounts());
+      int[] noSources = new int[rows.size()];
+      Arrays.fill(noSources, none);
+      assertArrayEquals(noSources, unsignedBytes(flagged.getSourceTypes()));
+      assertEquals(0, flagged.getSourceTypeCount(VariantLogicalType.DOUBLE_VALUE));
+      // Without the option, DOUBLE and FLOAT rows stay TYPE_MISMATCH with their stored type
+      assertStatusColumnsAreEqual(oldStringStatus, old.get(0).getStatus());
+      int[] oldSources = unsignedBytes(old.get(0).getSourceTypes());
+      for (int row = 0; row < 18; row++) {
+        assertEquals(row < 12 ? dbl : flt, oldSources[row], "row " + row);
+      }
+      assertEquals(12, old.get(0).getSourceTypeCount(VariantLogicalType.DOUBLE_VALUE));
+      assertEquals(6, old.get(0).getSourceTypeCount(VariantLogicalType.FLOAT_VALUE));
+      // A path without the TRY cast flag, and a path of another type, are unaffected
+      assertStatusColumnsAreEqual(unflaggedStatus, got.get(1).getStatus());
+      for (int p = 1; p < paths.length; p++) {
+        assertColumnsAreEqual(old.get(p).getValue(), got.get(p).getValue());
+        assertStatusColumnsAreEqual(old.get(p).getStatus(), got.get(p).getStatus());
+        assertArrayEquals(unsignedBytes(old.get(p).getSourceTypes()),
+            unsignedBytes(got.get(p).getSourceTypes()));
+      }
+      assertEquals(ovf, VariantOperationStatus.fromNative(
+          unsignedBytes(got.get(2).getStatus())[3]));
+    }
+  }
+
+  @Test
+  void typedMultiFieldSparkFloatToStringMatchesRunningJvm() {
+    // On Java 17 and 18, where Spark's text is the JVM's own Double.toString / Float.toString,
+    // random values of every exponent must print exactly as this JVM prints them
+    int feature = Runtime.version().feature();
+    if (feature < 17 || feature > 18) {
+      return;
+    }
+    VariantEncoder encoder = new VariantEncoder("a");
+    Random random = new Random(20261128);
+    int n = 20000;
+    List<StructData> rows = new ArrayList<>();
+    String[] expected = new String[n];
+    for (int i = 0; i < n; i++) {
+      List<Byte> leaf;
+      if (i % 2 == 0) {
+        double d = Double.longBitsToDouble(random.nextLong());
+        expected[i] = Double.toString(d);
+        leaf = VariantEncoder.float64(d);
+      } else {
+        float f = Float.intBitsToFloat(random.nextInt());
+        expected[i] = Float.toString(f);
+        leaf = VariantEncoder.float32(f);
+      }
+      rows.add(variant(encoder.metadata(), encoder.object(fields(field("a", leaf)))));
+    }
+    VariantUtils.TypedExtractOptions options = VariantUtils.TypedExtractOptions.builder()
+        .withSparkTryCast(new boolean[] {true})
+        .withSparkFloatToString(VariantUtils.SparkFloatToString.JAVA17)
+        .build();
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, rows.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, new String[] {"a"}, new DType[] {DType.STRING}, options));
+         ColumnVector want = ColumnVector.fromStrings(expected)) {
+      assertNull(got.get(0).getStatus());
+      assertEquals(n, got.get(0).getStatusCount(VariantOperationStatus.SUCCESS));
+      assertColumnsAreEqual(want, got.get(0).getValue());
+    }
+  }
+
+  @Test
+  void typedMultiFieldTypedExtractOptions() {
+    VariantUtils.TypedExtractOptions defaults = VariantUtils.TypedExtractOptions.DEFAULT;
+    assertNull(defaults.getAnyWidthInteger());
+    assertNull(defaults.getSparkTryCast());
+    assertNull(defaults.getSparkDecimalPrecisions());
+    assertEquals(0, defaults.getUnknownTypeMask());
+    assertFalse(defaults.withStatus());
+    assertFalse(defaults.withSourceTypes());
+    assertEquals(VariantUtils.SparkFloatToString.NONE, defaults.getSparkFloatToString());
+    assertEquals(0, VariantUtils.SparkFloatToString.NONE.getNativeId());
+    assertEquals(1, VariantUtils.SparkFloatToString.JAVA17.getNativeId());
+    assertThrows(NullPointerException.class,
+        () -> VariantUtils.TypedExtractOptions.builder().withSparkFloatToString(null));
+    // The options keep copies of the arrays
+    boolean[] tryCast = {true, false};
+    int[] precisions = {0, 0};
+    VariantUtils.TypedExtractOptions options = VariantUtils.TypedExtractOptions.builder()
+        .withAnyWidthInteger(new boolean[] {true, false})
+        .withSparkTryCast(tryCast)
+        .withSparkDecimalPrecisions(precisions)
+        .withUnknownTypeMask(1L << 25)
+        .withStatus(true)
+        .withSourceTypes(true)
+        .build();
+    tryCast[0] = false;
+    precisions[0] = 7;
+    assertArrayEquals(new boolean[] {true, false}, options.getSparkTryCast());
+    assertArrayEquals(new int[] {0, 0}, options.getSparkDecimalPrecisions());
+    options.getAnyWidthInteger()[0] = false;
+    assertArrayEquals(new boolean[] {true, false}, options.getAnyWidthInteger());
+    String[] paths = {"x", "y"};
+    DType[] types = {DType.INT32, DType.STRING};
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractTypedVariantFields(variant, paths, types, null));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractTypedVariantFields(null, paths, types, options));
+      // The same checks as the other overloads
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, types, VariantUtils.TypedExtractOptions.builder()
+              .withSparkTryCast(new boolean[] {true}).build()));
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, types, VariantUtils.TypedExtractOptions.builder()
+              .withAnyWidthInteger(new boolean[] {false, true}).build()));
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, types, VariantUtils.TypedExtractOptions.builder()
+              .withSparkDecimalPrecisions(new int[] {5, 0}).build()));
+      // The options overload gives what the positional overloads give
+      try (CloseableArray<VariantOperationResult> viaOptions = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths, types, options));
+           CloseableArray<VariantOperationResult> positional = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths, types,
+                   new boolean[] {true, false}, new boolean[] {true, false}, new int[] {0, 0},
+                   1L << 25, true, true));
+           CloseableArray<VariantOperationResult> plain = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(
+                   variant, paths, types, VariantUtils.TypedExtractOptions.DEFAULT));
+           CloseableArray<VariantOperationResult> plainOld = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0, false))) {
+        for (int i = 0; i < paths.length; i++) {
+          assertColumnsAreEqual(positional.get(i).getValue(), viaOptions.get(i).getValue());
+          assertStatusColumnsAreEqual(positional.get(i).getStatus(), viaOptions.get(i).getStatus());
+          assertArrayEquals(positional.get(i).getSourceTypeCounts(),
+              viaOptions.get(i).getSourceTypeCounts());
+          assertColumnsAreEqual(plainOld.get(i).getValue(), plain.get(i).getValue());
+          assertNull(plain.get(i).getStatus());
+          assertNull(plain.get(i).getSourceTypes());
+          assertArrayEquals(plainOld.get(i).getStatusCounts(), plain.get(i).getStatusCounts());
+        }
+      }
+    }
+  }
 }

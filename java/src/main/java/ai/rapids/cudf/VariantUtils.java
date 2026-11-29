@@ -650,7 +650,8 @@ public class VariantUtils {
    *   <li>to STRING: booleans ({@code true}, {@code false}), integers ({@code Long.toString}),
    *       decimals (plain digits with the trailing fractional zeros dropped, as Spark prints a
    *       Variant decimal: {@code 0.0000001}, {@code 100}) and UUIDs (canonical lowercase
-   *       text).</li>
+   *       text); DOUBLE and FLOAT only through the options overload, with
+   *       {@link SparkFloatToString#JAVA17}.</li>
    * </ul>
    *
    * <p>The status of a row stored as another type is then {@link VariantOperationStatus#SUCCESS}
@@ -753,7 +754,227 @@ public class VariantUtils {
       ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
       boolean[] sparkTryCast, int[] sparkDecimalPrecisions, long unknownTypeMask,
       boolean withStatus, boolean withSourceTypes) {
+    return extractTypedVariantFields(variantStruct, paths, targetTypes,
+        TypedExtractOptions.builder()
+            .withAnyWidthInteger(anyWidthInteger)
+            .withSparkTryCast(sparkTryCast)
+            .withSparkDecimalPrecisions(sparkDecimalPrecisions)
+            .withUnknownTypeMask(unknownTypeMask)
+            .withStatus(withStatus)
+            .withSourceTypes(withSourceTypes)
+            .build());
+  }
+
+  /**
+   * How Spark's TRY cast to STRING prints a Variant value stored as DOUBLE or FLOAT, for
+   * {@link TypedExtractOptions.Builder#withSparkFloatToString(SparkFloatToString)}.
+   */
+  public enum SparkFloatToString {
+    /** Not converted natively: such a row stays {@link VariantOperationStatus#TYPE_MISMATCH}. */
+    NONE(0),
+    /**
+     * Java 17's {@code Double.toString} of a DOUBLE and {@code Float.toString} of a FLOAT, which
+     * is what Spark prints when it runs on Java 17 or 18. Java 19 and later print other digits
+     * for some values (JDK-4511638), so this must not be used for Spark on them.
+     */
+    JAVA17(1);
+
+    private final int nativeId;
+
+    SparkFloatToString(int nativeId) {
+      this.nativeId = nativeId;
+    }
+
+    /** The value of the libcudf {@code spark_float_to_string_format} enumerator. */
+    public int getNativeId() {
+      return nativeId;
+    }
+  }
+
+  /**
+   * The options of
+   * {@link #extractTypedVariantFields(ColumnView, String[], DType[], TypedExtractOptions)}.
+   * Every option is off by default; the arrays are copied when the options are built.
+   */
+  public static final class TypedExtractOptions {
+    /** Every option off: no statuses, no source types, no conversions. */
+    public static final TypedExtractOptions DEFAULT = builder().build();
+
+    private final boolean[] anyWidthInteger;
+    private final boolean[] sparkTryCast;
+    private final int[] sparkDecimalPrecisions;
+    private final long unknownTypeMask;
+    private final boolean withStatus;
+    private final boolean withSourceTypes;
+    private final SparkFloatToString sparkFloatToString;
+
+    private TypedExtractOptions(Builder b) {
+      anyWidthInteger = b.anyWidthInteger == null ? null : b.anyWidthInteger.clone();
+      sparkTryCast = b.sparkTryCast == null ? null : b.sparkTryCast.clone();
+      sparkDecimalPrecisions =
+          b.sparkDecimalPrecisions == null ? null : b.sparkDecimalPrecisions.clone();
+      unknownTypeMask = b.unknownTypeMask;
+      withStatus = b.withStatus;
+      withSourceTypes = b.withSourceTypes;
+      sparkFloatToString = b.sparkFloatToString;
+    }
+
+    public static Builder builder() {
+      return new Builder();
+    }
+
+    /** A copy of the any-width integer flags, or null. */
+    public boolean[] getAnyWidthInteger() {
+      return anyWidthInteger == null ? null : anyWidthInteger.clone();
+    }
+
+    /** A copy of the Spark TRY cast flags, or null. */
+    public boolean[] getSparkTryCast() {
+      return sparkTryCast == null ? null : sparkTryCast.clone();
+    }
+
+    /** A copy of the Spark decimal precisions, or null. */
+    public int[] getSparkDecimalPrecisions() {
+      return sparkDecimalPrecisions == null ? null : sparkDecimalPrecisions.clone();
+    }
+
+    public long getUnknownTypeMask() {
+      return unknownTypeMask;
+    }
+
+    public boolean withStatus() {
+      return withStatus;
+    }
+
+    public boolean withSourceTypes() {
+      return withSourceTypes;
+    }
+
+    public SparkFloatToString getSparkFloatToString() {
+      return sparkFloatToString;
+    }
+
+    /** Builds {@link TypedExtractOptions}; every option starts off. */
+    public static final class Builder {
+      private boolean[] anyWidthInteger;
+      private boolean[] sparkTryCast;
+      private int[] sparkDecimalPrecisions;
+      private long unknownTypeMask;
+      private boolean withStatus;
+      private boolean withSourceTypes;
+      private SparkFloatToString sparkFloatToString = SparkFloatToString.NONE;
+
+      private Builder() {}
+
+      /**
+       * Null, or one flag per path; a set flag decodes the path as
+       * {@link #castVariantIntegerWithStatus(ColumnView, DType, ColumnView)} does and needs an
+       * INT8, INT16, INT32 or INT64 target type.
+       */
+      public Builder withAnyWidthInteger(boolean[] flags) {
+        anyWidthInteger = flags;
+        return this;
+      }
+
+      /**
+       * Null, or one flag per path; a set flag converts a value stored as another type as
+       * Spark's {@code try_variant_get} does (see
+       * {@link #extractTypedVariantFields(ColumnView, String[], DType[], boolean[], boolean[],
+       * long, boolean, boolean)}) and needs a BOOL8, INT8, INT16, INT32, INT64, FLOAT32, FLOAT64
+       * or STRING target type, or a decimal target type with a Spark decimal precision.
+       */
+      public Builder withSparkTryCast(boolean[] flags) {
+        sparkTryCast = flags;
+        return this;
+      }
+
+      /**
+       * Null, or one entry per path: 0, or the precision of a Spark decimal target (see
+       * {@link #extractTypedVariantFields(ColumnView, String[], DType[], boolean[], boolean[],
+       * int[], long, boolean, boolean)}).
+       */
+      public Builder withSparkDecimalPrecisions(int[] precisions) {
+        sparkDecimalPrecisions = precisions;
+        return this;
+      }
+
+      /**
+       * Bit {@code i} set marks Variant primitive type ID {@code i} as unknown to the caller; 0
+       * marks none. Only steps before a path's last are checked.
+       */
+      public Builder withUnknownTypeMask(long mask) {
+        unknownTypeMask = mask;
+        return this;
+      }
+
+      /** Whether each result also holds its per-row status column. */
+      public Builder withStatus(boolean value) {
+        withStatus = value;
+        return this;
+      }
+
+      /** Whether each result also holds its source type column and counts. */
+      public Builder withSourceTypes(boolean value) {
+        withSourceTypes = value;
+        return this;
+      }
+
+      /**
+       * How a path whose {@code sparkTryCast} flag is set and whose target type is STRING
+       * converts a value stored as DOUBLE or FLOAT: {@link SparkFloatToString#NONE} (the
+       * default) leaves it {@link VariantOperationStatus#TYPE_MISMATCH};
+       * {@link SparkFloatToString#JAVA17} gives {@link VariantOperationStatus#SUCCESS} with the
+       * text Spark prints on Java 17 or 18 ({@code Double.toString} or {@code Float.toString}),
+       * or {@link VariantOperationStatus#MALFORMED_VARIANT} for a truncated payload.
+       */
+      public Builder withSparkFloatToString(SparkFloatToString format) {
+        sparkFloatToString = Objects.requireNonNull(format, "format");
+        return this;
+      }
+
+      public TypedExtractOptions build() {
+        return new TypedExtractOptions(this);
+      }
+    }
+  }
+
+  /**
+   * Extract each of {@code paths} and decode it into the matching {@code targetTypes} element in
+   * one native call, with the given options: every option of the other
+   * {@code extractTypedVariantFields} overloads (which call this one), and how Spark's TRY cast
+   * to STRING prints values stored as DOUBLE or FLOAT
+   * ({@link TypedExtractOptions.Builder#withSparkFloatToString(SparkFloatToString)}).
+   *
+   * <p>With {@link SparkFloatToString#JAVA17}, a row of a path whose {@code sparkTryCast} flag is
+   * set and whose target type is STRING, holding a DOUBLE or a FLOAT, is
+   * {@link VariantOperationStatus#SUCCESS} with the text of Java 17's {@code Double.toString} or
+   * {@code Float.toString} (for example {@code 1.23456789012345664E17}, {@code 1.23456792E8},
+   * {@code 4.9E-324}, {@code 1.0E7}, {@code 0.001}, {@code -0.0}, {@code NaN},
+   * {@code -Infinity}), exactly as Spark's cast prints it on Java 17 or 18; such a row is
+   * {@link VariantOperationStatus#TYPE_MISMATCH} otherwise. Every other row is unaffected.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array of supported target types, parallel to {@code paths}
+   * @param options the options; {@link TypedExtractOptions#DEFAULT} for none
+   * @return one owning result per path, in path order; the caller must close each element
+   * @throws NullPointerException if a required argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ, a target type is unsupported, a
+   *                                  flagged any-width target type is not a signed integer, a
+   *                                  flagged TRY cast target type is not supported, or a
+   *                                  precision is invalid for its target type
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] extractTypedVariantFields(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes,
+      TypedExtractOptions options) {
     Objects.requireNonNull(variantStruct, "variantStruct");
+    Objects.requireNonNull(options, "options");
+    boolean[] anyWidthInteger = options.anyWidthInteger;
+    boolean[] sparkTryCast = options.sparkTryCast;
+    int[] sparkDecimalPrecisions = options.sparkDecimalPrecisions;
     validatePaths(paths);
     int[] typeIds = new int[paths.length];
     int[] scales = new int[paths.length];
@@ -808,9 +1029,10 @@ public class VariantUtils {
       }
     }
     long[] handles = extractTypedVariantFields(variantStruct.getNativeView(), paths, typeIds,
-        scales, anyWidthInteger, sparkTryCast, sparkDecimalPrecisions, unknownTypeMask,
-        withStatus, withSourceTypes);
-    return toTypedResults(handles, paths.length, withStatus, withSourceTypes);
+        scales, anyWidthInteger, sparkTryCast, sparkDecimalPrecisions,
+        options.sparkFloatToString.getNativeId(), options.unknownTypeMask, options.withStatus,
+        options.withSourceTypes);
+    return toTypedResults(handles, paths.length, options.withStatus, options.withSourceTypes);
   }
 
   /**
@@ -897,5 +1119,5 @@ public class VariantUtils {
   private static native long[] extractTypedVariantFields(
       long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
       boolean[] anyWidthInteger, boolean[] sparkTryCast, int[] sparkDecimalPrecisions,
-      long unknownTypeMask, boolean withStatus, boolean withSourceTypes);
+      int sparkFloatToString, long unknownTypeMask, boolean withStatus, boolean withSourceTypes);
 }
