@@ -4,6 +4,7 @@
  */
 
 #include "io/utilities/block_utils.cuh"
+#include "variant_java17_float_format.cuh"
 #include "variant_path.hpp"
 
 #include <cudf/column/column_device_view.cuh>
@@ -3183,12 +3184,29 @@ __device__ void format_uuid(uint8_t const* bytes, char* out)
 /**
  * @brief Spark's TRY cast to `STRING` of a value that is not a string: its length, and its text
  * written to `out` unless it is null. The status is `SUCCESS`, `MALFORMED_VARIANT`, or
- * `TYPE_MISMATCH` when the value's type is not formatted here.
+ * `TYPE_MISMATCH` when the value's type is not formatted here. With `FloatStrings`, a `DOUBLE`
+ * or `FLOAT` is printed as Java 17's `Double.toString` or `Float.toString` prints it.
  */
+template <bool FloatStrings = false>
 __device__ cuda::std::pair<op_status, size_type> try_cast_to_string(device_span<uint8_t const> val,
                                                                     char* out)
 {
-  using kind     = try_cast_source::kind;
+  using kind = try_cast_source::kind;
+  if constexpr (FloatStrings) {
+    if (!val.empty() && decode_basic_type(val[0]) == basic_type::PRIMITIVE) {
+      auto const ptype = static_cast<primitive_type>(variant_value_header(val[0]));
+      if (ptype == primitive_type::FLOAT64) {
+        auto const value = decode_primitive<double>(val);
+        if (!value.has_value()) { return {op_status::MALFORMED_VARIANT, 0}; }
+        return {op_status::SUCCESS, java17::double_to_string(*value, out)};
+      }
+      if (ptype == primitive_type::FLOAT32) {
+        auto const value = decode_primitive<float>(val);
+        if (!value.has_value()) { return {op_status::MALFORMED_VARIANT, 0}; }
+        return {op_status::SUCCESS, java17::float_to_string(*value, out)};
+      }
+    }
+  }
   auto const src = decode_try_cast_source(val);
   switch (src.type) {
     case kind::MALFORMED: return {op_status::MALFORMED_VARIANT, 0};
@@ -3235,11 +3253,15 @@ __device__ cuda::std::pair<op_status, size_type> try_cast_to_string(device_span<
  * With `SparkDecimal` (which needs `TryCast`), a decimal path with a `precision` decodes every
  * located row as Spark's decimal of that precision (`spark_decimal_row`).
  *
+ * With `FloatStrings` (which needs `TryCast`), a flagged string path also formats `DOUBLE` and
+ * `FLOAT` values, as Java 17 prints them. That needs much more state per thread, so it is an
+ * instance of its own, launched only when a call asks for it.
+ *
  * With `SourceTypes`, each row of `d_source_types[path]` is set to the `variant_logical_type` of
  * the located value when the final status is `TYPE_MISMATCH`, else to `variant_no_source_type`,
  * and slot `layout.source_types + t` counts the `TYPE_MISMATCH` rows of stored type `t`.
  */
-template <bool SourceTypes, bool TryCast, bool SparkDecimal = false>
+template <bool SourceTypes, bool TryCast, bool SparkDecimal = false, bool FloatStrings = false>
 CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   cudf::lists_column_device_view values,
   device_span<path_decode_target const> targets,
@@ -3309,7 +3331,7 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
               st           = cast_status_for_string(val);
               if constexpr (TryCast) {
                 if (target.try_cast && st == op_status::TYPE_MISMATCH) {
-                  auto const [cast_status, length] = try_cast_to_string(val, nullptr);
+                  auto const [cast_status, length] = try_cast_to_string<FloatStrings>(val, nullptr);
                   st                               = cast_status;
                   if (st == op_status::SUCCESS) {
                     d_sizes[out]       = length;
@@ -3426,8 +3448,9 @@ CUDF_KERNEL void string_path_bases_kernel(int64_t const* d_counts,
 /**
  * @brief Writes the strings that the fused decode formatted (those whose source offset it set
  * negative) into each string path's chars, at the offsets the scan produced. The copy of the other
- * strings skips them.
+ * strings skips them. `FloatStrings` must be the decode's.
  */
+template <bool FloatStrings>
 CUDF_KERNEL __launch_bounds__(block_size) void write_formatted_strings_kernel(
   cudf::lists_column_device_view values,
   device_span<size_type const> d_src_offsets,
@@ -3448,7 +3471,7 @@ CUDF_KERNEL __launch_bounds__(block_size) void write_formatted_strings_kernel(
     auto const row_val = list_row_span(values, row);
     auto const offset  = static_cast<std::size_t>(-1 - src);
     auto const val     = row_val.subspan(offset, row_val.size() - offset);
-    try_cast_to_string(val, reinterpret_cast<char*>(d_chars[path] + begin));
+    try_cast_to_string<FloatStrings>(val, reinterpret_cast<char*>(d_chars[path] + begin));
   }
 }
 
@@ -3883,6 +3906,10 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
                  options.spark_decimal_precisions.size() == paths.size(),
                "Spark decimal precisions must be empty or one per path",
                std::invalid_argument);
+  CUDF_EXPECTS(options.spark_float_to_string == spark_float_to_string_format::NONE ||
+                 options.spark_float_to_string == spark_float_to_string_format::JAVA17,
+               "invalid Spark float to string format",
+               std::invalid_argument);
 
   auto const num_paths = static_cast<size_type>(paths.size());
   auto const num_rows  = variant_column.size();
@@ -3940,6 +3967,13 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   // Spark decimal paths use the decode with the conversions, in an instance of its own
   bool const any_spark_decimal = std::ranges::any_of(precisions, [](auto p) { return p != 0; });
   bool const any_try_cast = std::ranges::any_of(try_cast, std::identity{}) || any_spark_decimal;
+  // Java 17's text of DOUBLE and FLOAT values, for the flagged string paths
+  bool float_strings = false;
+  if (options.spark_float_to_string == spark_float_to_string_format::JAVA17) {
+    for (size_type path_idx = 0; path_idx < num_paths; ++path_idx) {
+      float_strings |= try_cast[path_idx] && kinds[path_idx] == decode_kind::STRING;
+    }
+  }
 
   extracted_variant_fields result;
   result.status_counts.resize(num_paths);
@@ -4092,9 +4126,15 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
                                                     d_source_types,
                                                     d_counts.data());
     };
-    // The Spark decimal decode is a kernel instance of its own, so that the others keep their
-    // register use
-    if (options.return_source_types) {
+    // The Spark decimal decode and the Java 17 text of DOUBLE and FLOAT values are kernel instances
+    // of their own, so that the others keep their register use
+    if (float_strings) {
+      if (options.return_source_types) {
+        launch(decode_located_values_kernel<true, true, true, true>);
+      } else {
+        launch(decode_located_values_kernel<false, true, true, true>);
+      }
+    } else if (options.return_source_types) {
       if (any_spark_decimal) {
         launch(decode_located_values_kernel<true, true, true>);
       } else if (any_try_cast) {
@@ -4190,9 +4230,16 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
           copy.template operator()<int64_t, true>();
         }
         // The formatted strings are written where the copy left room for them
-        auto const grid = cudf::detail::grid_1d{num_string_outputs, block_size};
-        write_formatted_strings_kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
-          input.values(), string_src_offsets, d_offsets.data(), d_out.data(), num_rows);
+        auto const grid  = cudf::detail::grid_1d{num_string_outputs, block_size};
+        auto const write = [&](auto kernel) {
+          kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
+            input.values(), string_src_offsets, d_offsets.data(), d_out.data(), num_rows);
+        };
+        if (float_strings) {
+          write(write_formatted_strings_kernel<true>);
+        } else {
+          write(write_formatted_strings_kernel<false>);
+        }
         CUDF_CUDA_TRY(cudaGetLastError());
       }
     }
