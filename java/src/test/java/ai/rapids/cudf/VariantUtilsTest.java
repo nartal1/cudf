@@ -3336,9 +3336,45 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   /**
+   * The source types and their counts that {@code extractTypedVariantFields} should return for a
+   * path: the logical type of the raw value of each TYPE_MISMATCH row, and
+   * {@link VariantOperationResult#NO_SOURCE_TYPE} elsewhere.
+   */
+  private static int[] expectedSourceTypes(ColumnView rawValue, ColumnView finalStatus,
+      long[] counts) {
+    try (ColumnVector logical = VariantUtils.getVariantTypeId(rawValue);
+         HostColumnVector hostLogical = logical.copyToHost();
+         HostColumnVector hostStatus = finalStatus.copyToHost()) {
+      int rows = (int) finalStatus.getRowCount();
+      int[] expected = new int[rows];
+      for (int row = 0; row < rows; row++) {
+        expected[row] = VariantOperationResult.NO_SOURCE_TYPE;
+        if ((hostStatus.getByte(row) & 0xff) ==
+            VariantOperationStatus.TYPE_MISMATCH.getNativeId()) {
+          assertFalse(hostLogical.isNull(row));
+          expected[row] = hostLogical.getByte(row) & 0xff;
+          counts[expected[row]]++;
+        }
+      }
+      return expected;
+    }
+  }
+
+  private static int[] unsignedBytes(ColumnView column) {
+    try (HostColumnVector host = column.copyToHost()) {
+      int[] values = new int[(int) column.getRowCount()];
+      for (int row = 0; row < values.length; row++) {
+        values[row] = host.getByte(row) & 0xff;
+      }
+      return values;
+    }
+  }
+
+  /**
    * Check that {@code extractTypedVariantFields} agrees with the multi-path raw extraction followed
    * by a per-path cast that propagates the extraction status, with and without returned statuses,
-   * and that its status counts and null counts match the returned columns.
+   * and that its status counts and null counts match the returned columns. A call with source
+   * types also returns the stored type of the TYPE_MISMATCH rows, and changes nothing else.
    */
   private static void assertTypedMatchesStaged(
       ColumnView variant, String[] paths, DType[] types, boolean[] anyWidth) {
@@ -3347,9 +3383,13 @@ public class VariantUtilsTest extends CudfTestBase {
          CloseableArray<VariantOperationResult> typed = CloseableArray.wrap(
              VariantUtils.extractTypedVariantFields(variant, paths, types, anyWidth, 0, true));
          CloseableArray<VariantOperationResult> noStatus = CloseableArray.wrap(
-             VariantUtils.extractTypedVariantFields(variant, paths, types, anyWidth, 0, false))) {
+             VariantUtils.extractTypedVariantFields(variant, paths, types, anyWidth, 0, false));
+         CloseableArray<VariantOperationResult> withSources = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, anyWidth, 0, true, true))) {
       assertEquals(paths.length, typed.size());
       assertEquals(paths.length, noStatus.size());
+      assertEquals(paths.length, withSources.size());
       for (int i = 0; i < paths.length; i++) {
         String name = "paths[" + i + "] = " + paths[i] + " as " + types[i];
         boolean any = anyWidth != null && anyWidth[i];
@@ -3373,6 +3413,21 @@ public class VariantUtilsTest extends CudfTestBase {
           assertNull(bare.getStatus(), name);
           assertColumnsAreEqual(expected.getValue(), bare.getValue(), name);
           assertArrayEquals(counts, bare.getStatusCounts(), name);
+          assertNull(got.getSourceTypes(), name);
+          assertNull(got.getSourceTypeCounts(), name);
+
+          VariantOperationResult sourced = withSources.get(i);
+          assertColumnsAreEqual(expected.getValue(), sourced.getValue(), name);
+          assertStatusColumnsAreEqual(expected.getStatus(), sourced.getStatus());
+          assertArrayEquals(counts, sourced.getStatusCounts(), name);
+          long[] typeCounts = new long[VariantLogicalType.values().length];
+          int[] sources = expectedSourceTypes(rawValue, expected.getStatus(), typeCounts);
+          assertEquals(DType.UINT8, sourced.getSourceTypes().getType(), name);
+          assertNull(sourced.getSourceTypes().getValid(), name);
+          assertArrayEquals(sources, unsignedBytes(sourced.getSourceTypes()), name);
+          assertArrayEquals(typeCounts, sourced.getSourceTypeCounts(), name);
+          assertEquals(Arrays.stream(typeCounts).sum(),
+              sourced.getStatusCount(VariantOperationStatus.TYPE_MISMATCH), name);
         }
       }
     }
@@ -3496,6 +3551,98 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   @Test
+  void typedMultiFieldReturnsSourceTypesOfMismatchedRows() {
+    VariantEncoder encoder = new VariantEncoder("a", "o", "x");
+    List<Byte> uuid = concat(VariantEncoder.primitiveHeader(20), VariantEncoder.box(new byte[16]));
+    // Leaves of "a" and of "o.x", with their logical types
+    List<List<Byte>> leaves = Arrays.asList(
+        VariantEncoder.int8(5), VariantEncoder.int64(1L << 40), VariantEncoder.float64(2.5),
+        VariantEncoder.float32(1.5f), VariantEncoder.decimal4(12345, 2), VariantEncoder.bool(true),
+        VariantEncoder.string("text"), uuid,
+        VariantEncoder.timestamp(17L, false, false), VariantEncoder.timestamp(17L, true, true),
+        encoder.object(fields(field("x", VariantEncoder.int8(1)))),
+        VariantEncoder.nullValue());
+    VariantLogicalType[] leafTypes = {
+        VariantLogicalType.LONG_VALUE, VariantLogicalType.LONG_VALUE,
+        VariantLogicalType.DOUBLE_VALUE, VariantLogicalType.FLOAT_VALUE,
+        VariantLogicalType.DECIMAL, VariantLogicalType.BOOLEAN, VariantLogicalType.STRING,
+        VariantLogicalType.UUID, VariantLogicalType.TIMESTAMP, VariantLogicalType.TIMESTAMP_NTZ,
+        VariantLogicalType.OBJECT, VariantLogicalType.NULL_VALUE};
+    List<StructData> rows = new ArrayList<>();
+    for (List<Byte> leaf : leaves) {
+      rows.add(variant(encoder.metadata(), encoder.object(fields(
+          field("a", leaf), field("o", encoder.object(fields(field("x", leaf))))))));
+    }
+    rows.add(variant(encoder.metadata(), encoder.object(fields(field("x", leaves.get(0))))));
+    rows.add(null);
+    String[] paths = {"a", "o.x", "a"};
+    DType[] types = {DType.INT64, DType.STRING, DType.FLOAT64};
+    boolean[] anyWidth = {true, false, false};
+    int none = VariantOperationResult.NO_SOURCE_TYPE;
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, rows.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, anyWidth, 0, true, true));
+         CloseableArray<VariantOperationResult> bare = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, anyWidth, 0, false, false))) {
+      VariantLogicalType[] matching = {
+          VariantLogicalType.LONG_VALUE, VariantLogicalType.STRING,
+          VariantLogicalType.DOUBLE_VALUE};
+      for (int p = 0; p < paths.length; p++) {
+        int[] expected = new int[rows.size()];
+        long[] counts = new long[VariantLogicalType.values().length];
+        for (int i = 0; i < leaves.size(); i++) {
+          VariantLogicalType type = leafTypes[i];
+          boolean mismatch = type != matching[p] && type != VariantLogicalType.NULL_VALUE;
+          expected[i] = mismatch ? type.getNativeId() : none;
+          if (mismatch) {
+            counts[type.getNativeId()]++;
+          }
+        }
+        // a missing path and a null row
+        expected[leaves.size()] = none;
+        expected[leaves.size() + 1] = none;
+        VariantOperationResult result = got.get(p);
+        assertArrayEquals(expected, unsignedBytes(result.getSourceTypes()), paths[p]);
+        assertArrayEquals(counts, result.getSourceTypeCounts(), paths[p]);
+        assertEquals(counts[VariantLogicalType.UUID.getNativeId()],
+            result.getSourceTypeCount(VariantLogicalType.UUID), paths[p]);
+        assertEquals(Arrays.stream(counts).sum(),
+            result.getStatusCount(VariantOperationStatus.TYPE_MISMATCH), paths[p]);
+        assertColumnsAreEqual(bare.get(p).getValue(), result.getValue(), paths[p]);
+        assertArrayEquals(bare.get(p).getStatusCounts(), result.getStatusCounts(), paths[p]);
+        assertNull(bare.get(p).getStatus());
+        assertNull(bare.get(p).getSourceTypes());
+        assertNull(bare.get(p).getSourceTypeCounts());
+        assertThrows(IllegalStateException.class,
+            () -> bare.get(0).getSourceTypeCount(VariantLogicalType.UUID));
+      }
+      // The long leaf as BIGINT and the timestamp leaves as STRING are the per-type counts
+      assertEquals(0, got.get(0).getSourceTypeCount(VariantLogicalType.LONG_VALUE));
+      assertEquals(2, got.get(1).getSourceTypeCount(VariantLogicalType.LONG_VALUE));
+      assertEquals(1, got.get(1).getSourceTypeCount(VariantLogicalType.TIMESTAMP));
+
+      // A source type column closes with its result, and a retained one outlives it
+      VariantOperationResult[] again = VariantUtils.extractTypedVariantFields(
+          variant, paths, types, anyWidth, 0, false, true);
+      ColumnVector retained = again[0].getSourceTypes().incRefCount();
+      try {
+        for (VariantOperationResult result : again) {
+          assertNull(result.getStatus());
+          result.close();
+          result.close();
+        }
+        assertEquals(1, retained.getRefCount());
+        assertArrayEquals(unsignedBytes(got.get(0).getSourceTypes()), unsignedBytes(retained));
+      } finally {
+        retained.close();
+      }
+    }
+  }
+
+  @Test
   void typedMultiFieldEmptyInputsAndArguments() {
     String[] paths = {"x", "y"};
     DType[] types = {DType.INT32, DType.STRING};
@@ -3514,6 +3661,15 @@ public class VariantUtilsTest extends CudfTestBase {
         assertEquals(0, emptyRows.get(i).getStatus().getRowCount());
         assertArrayEquals(new long[VariantOperationStatus.values().length],
             emptyRows.get(i).getStatusCounts());
+      }
+      try (CloseableArray<VariantOperationResult> emptySources = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(empty, paths, types, null, 0, false, true))) {
+        for (int i = 0; i < 2; i++) {
+          assertEquals(0, emptySources.get(i).getSourceTypes().getRowCount());
+          assertEquals(DType.UINT8, emptySources.get(i).getSourceTypes().getType());
+          assertArrayEquals(new long[VariantLogicalType.values().length],
+              emptySources.get(i).getSourceTypeCounts());
+        }
       }
 
       assertThrows(NullPointerException.class, () -> VariantUtils.extractTypedVariantFields(

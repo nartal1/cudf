@@ -2044,9 +2044,17 @@ struct path_decode_target {
   int32_t scale;  // The decimal scale; unused otherwise
 };
 
-// Per-path counters the fused decode accumulates: one per status, then the string bytes
-constexpr int path_counters        = num_variant_statuses + 1;
-constexpr int string_bytes_counter = num_variant_statuses;
+// Per-path counters the fused decode accumulates: one per status, then the string bytes, then,
+// when source types are asked for, the TYPE_MISMATCH rows of each stored type
+constexpr int path_counters             = num_variant_statuses + 1;
+constexpr int string_bytes_counter      = num_variant_statuses;
+constexpr int source_type_counter_start = path_counters;
+
+// The number of counters each path has
+CUDF_HOST_DEVICE constexpr int counters_per_path(bool source_types)
+{
+  return path_counters + (source_types ? num_variant_logical_types : 0);
+}
 
 // Each thread of the fused decode handles about this many rows of a path, so that each block's
 // reduction of its counters is amortized over many rows
@@ -2154,9 +2162,15 @@ __device__ void zero_output_row(path_decode_target const& target, size_type row)
  * source offset are replaced by the string's length (0 for a null row) and the offset of its
  * payload within the row's value, so that a scan and the batched copy produce the strings column.
  *
- * `d_counts[path * path_counters + s]` accumulates the rows of each status `s`, and slot
- * `string_bytes_counter` the total string length of a string path. The counts must start at zero.
+ * `d_counts[path * counters_per_path(SourceTypes) + s]` accumulates the rows of each status `s`,
+ * and slot `string_bytes_counter` the total string length of a string path. The counts must start
+ * at zero.
+ *
+ * With `SourceTypes`, each row of `d_source_types[path]` is set to the `variant_logical_type` of
+ * the located value when the final status is `TYPE_MISMATCH`, else to `variant_no_source_type`,
+ * and slot `source_type_counter_start + t` counts the `TYPE_MISMATCH` rows of stored type `t`.
  */
+template <bool SourceTypes>
 CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   cudf::lists_column_device_view values,
   device_span<path_decode_target const> targets,
@@ -2164,15 +2178,18 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   device_span<bitmask_type* const> d_null_masks,
   device_span<size_type> d_sizes,
   device_span<size_type> d_src_offsets,
+  device_span<uint8_t* const> d_source_types,
   int64_t* d_counts)
 {
+  constexpr int num_counters = counters_per_path(SourceTypes);
+
   auto const num_rows  = values.size();
   auto const num_paths = static_cast<size_type>(targets.size());
   auto const lane      = static_cast<thread_index_type>(threadIdx.x % cudf::detail::warp_size);
   auto const first_row = static_cast<thread_index_type>(blockIdx.x) * block_size + threadIdx.x;
   auto const stride    = static_cast<thread_index_type>(gridDim.x) * block_size;
 
-  __shared__ int64_t block_counts[path_counters];
+  __shared__ int64_t block_counts[num_counters];
 
   for (auto path = static_cast<size_type>(blockIdx.y); path < num_paths;
        path += static_cast<size_type>(gridDim.y)) {
@@ -2181,11 +2198,23 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
     auto* const mask     = d_null_masks[path];
     bool const is_string = target.kind == decode_kind::STRING;
 
-    if (threadIdx.x < path_counters) { block_counts[threadIdx.x] = 0; }
+    if (threadIdx.x < num_counters) { block_counts[threadIdx.x] = 0; }
     __syncthreads();
 
     cuda::std::array<size_type, num_variant_statuses> counts{};
     int64_t string_bytes = 0;
+    // A thread counts its TYPE_MISMATCH rows by stored type a run of one type at a time, so that
+    // rows of one type, the usual case, cost one shared-memory add per thread and path
+    [[maybe_unused]] uint8_t run_type     = variant_no_source_type;
+    [[maybe_unused]] int32_t run_count    = 0;
+    [[maybe_unused]] auto const flush_run = [&] {
+      if (run_count > 0) {
+        cuda::atomic_ref<int64_t, cuda::thread_scope_block>{
+          block_counts[source_type_counter_start + run_type]}
+          .fetch_add(run_count, cuda::std::memory_order_relaxed);
+        run_count = 0;
+      }
+    };
     // Every lane of a warp runs the same iterations, since the warp's rows make up one mask word
     for (auto row = first_row; row - lane < num_rows; row += stride) {
       bool valid = false;
@@ -2193,6 +2222,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
         auto const r   = static_cast<size_type>(row);
         auto const out = flat_index(path, r, num_rows);
         auto st        = status[r];
+        // Only the decode below gives TYPE_MISMATCH, so only it can set a source type
+        [[maybe_unused]] uint8_t source_type = variant_no_source_type;
         if (st == op_status::SUCCESS) {
           auto const row_val = list_row_span(values, r);
           auto const val     = row_val.subspan(d_src_offsets[out], d_sizes[out]);
@@ -2209,11 +2240,26 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
           } else {
             st = decode_located_row(target, val, r);
           }
+          if constexpr (SourceTypes) {
+            if (st == op_status::TYPE_MISMATCH) {
+              // A TYPE_MISMATCH value always has a recognized type
+              auto const ltype = logical_type_of(val);
+              if (ltype.has_value()) {
+                source_type = static_cast<uint8_t>(*ltype);
+                if (source_type != run_type) {
+                  flush_run();
+                  run_type = source_type;
+                }
+                ++run_count;
+              }
+            }
+          }
         } else if (is_string) {
           d_sizes[out] = 0;
         } else {
           zero_output_row(target, r);
         }
+        if constexpr (SourceTypes) { d_source_types[path][r] = source_type; }
         status[r] = st;
         valid     = st == op_status::SUCCESS;
 #pragma unroll
@@ -2225,6 +2271,7 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
       if (lane == 0) { mask[cudf::word_index(static_cast<size_type>(row))] = word; }
     }
 
+    if constexpr (SourceTypes) { flush_run(); }
     // Each warp sums its counters, and one lane per warp adds them to the block's
 #pragma unroll
     for (int s = 0; s < path_counters; ++s) {
@@ -2238,9 +2285,9 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
       }
     }
     __syncthreads();
-    if (threadIdx.x < path_counters && block_counts[threadIdx.x] != 0) {
+    if (threadIdx.x < num_counters && block_counts[threadIdx.x] != 0) {
       cuda::atomic_ref<int64_t, cuda::thread_scope_device>{
-        d_counts[static_cast<int64_t>(path) * path_counters + threadIdx.x]}
+        d_counts[static_cast<int64_t>(path) * num_counters + threadIdx.x]}
         .fetch_add(block_counts[threadIdx.x], cuda::std::memory_order_relaxed);
     }
     // The block's counters are reset for its next path only once they have all been read
@@ -2258,6 +2305,7 @@ constexpr int64_t max_sizes_per_scan = int64_t{1} << 30;
  * it, since there are few paths.
  */
 CUDF_KERNEL void string_path_bases_kernel(int64_t const* d_counts,
+                                          int num_counters,
                                           size_type num_string_paths,
                                           size_type paths_per_group,
                                           size_type num_rows,
@@ -2267,7 +2315,7 @@ CUDF_KERNEL void string_path_bases_kernel(int64_t const* d_counts,
   int64_t base = 0;
   for (size_type path = 0; path < num_string_paths; ++path) {
     if (path % paths_per_group == 0) { base = 0; }
-    auto const total = d_counts[static_cast<int64_t>(path) * path_counters + string_bytes_counter];
+    auto const total = d_counts[static_cast<int64_t>(path) * num_counters + string_bytes_counter];
     d_bases[path]    = base;
     // A total past size_type is rejected on the host before the column is returned
     d_offsets[path][num_rows] = static_cast<size_type>(total);
@@ -2710,6 +2758,7 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
 
   extracted_variant_fields result;
   result.status_counts.resize(num_paths);
+  if (options.return_source_types) { result.source_type_counts.resize(num_paths); }
   if (num_paths == 0) {
     result.columns = std::make_unique<table>(std::vector<std::unique_ptr<column>>{});
     return result;
@@ -2724,6 +2773,9 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
       output.push_back(make_empty_column(type));
       if (options.return_statuses) {
         result.statuses.push_back(make_empty_column(data_type{type_id::UINT8}));
+      }
+      if (options.return_source_types) {
+        result.source_types.push_back(make_empty_column(data_type{type_id::UINT8}));
       }
     }
     result.columns = std::make_unique<table>(std::move(output));
@@ -2762,11 +2814,13 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   std::vector<rmm::device_buffer> data;
   std::vector<std::unique_ptr<column>> offsets_columns;
   std::vector<std::unique_ptr<column>> status_columns;
+  std::vector<std::unique_ptr<column>> source_type_columns;
   rmm::device_buffer status_scratch(
     options.return_statuses ? 0 : static_cast<std::size_t>(num_outputs), stream, temp_mr);
   std::vector<bitmask_type*> mask_ptrs;
   std::vector<op_status*> status_ptrs;
   std::vector<size_type*> offsets_ptrs;
+  std::vector<uint8_t*> source_type_ptrs;
   std::vector<path_decode_target> targets;
   for (size_type k = 0; k < num_paths; ++k) {
     auto const path_idx = order[k];
@@ -2781,6 +2835,11 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     } else {
       status_ptrs.push_back(static_cast<op_status*>(status_scratch.data()) +
                             flat_index(k, 0, num_rows));
+    }
+    if (options.return_source_types) {
+      source_type_columns.push_back(make_numeric_column(
+        data_type{type_id::UINT8}, num_rows, mask_state::UNALLOCATED, stream, mr));
+      source_type_ptrs.push_back(source_type_columns.back()->mutable_view().data<uint8_t>());
     }
     if (kinds[path_idx] == decode_kind::STRING) {
       offsets_columns.push_back(make_numeric_column(
@@ -2800,11 +2859,13 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   auto const statuses_slice = staging.add(status_ptrs);
   auto const offsets_slice  = staging.add(offsets_ptrs);
   auto const targets_slice  = staging.add(targets);
+  auto const sources_slice  = staging.add(source_type_ptrs);
   auto const d_staged       = staging.upload(stream, temp_mr);
   auto const d_null_masks   = staging_buffer::get(d_staged, masks_slice);
   auto const d_statuses     = staging_buffer::get(d_staged, statuses_slice);
   auto const d_offsets      = staging_buffer::get(d_staged, offsets_slice);
   auto const d_targets      = staging_buffer::get(d_staged, targets_slice);
+  auto const d_source_types = staging_buffer::get(d_staged, sources_slice);
 
   locate_variant_paths(input,
                        staged_trie.get(d_staged),
@@ -2816,9 +2877,10 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
                        stream,
                        temp_mr);
 
-  // Status counts and string byte totals of every path, and the string paths' byte bases, share a
-  // buffer so that the counters come back with a single readback
-  auto const num_counters = static_cast<std::size_t>(num_paths) * path_counters;
+  // Status counts, string byte totals and source type counts of every path, and the string paths'
+  // byte bases, share a buffer so that the counters come back with a single readback
+  auto const stride       = counters_per_path(options.return_source_types);
+  auto const num_counters = static_cast<std::size_t>(num_paths) * stride;
   auto d_counts           = cudf::detail::make_zeroed_device_uvector_async<int64_t>(
     num_counters + num_string_paths, stream, temp_mr);
   {
@@ -2827,8 +2889,21 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     dim3 const grid{
       static_cast<unsigned>(cudf::detail::div_rounding_up_safe(num_rows, rows_per_block)),
       static_cast<unsigned>(std::min(static_cast<std::size_t>(num_paths), max_grid_y))};
-    decode_located_values_kernel<<<grid, block_size, 0, stream.get()>>>(
-      input.values(), d_targets, d_statuses, d_null_masks, d_sizes, d_src_offsets, d_counts.data());
+    auto const launch = [&](auto kernel) {
+      kernel<<<grid, block_size, 0, stream.get()>>>(input.values(),
+                                                    d_targets,
+                                                    d_statuses,
+                                                    d_null_masks,
+                                                    d_sizes,
+                                                    d_src_offsets,
+                                                    d_source_types,
+                                                    d_counts.data());
+    };
+    if (options.return_source_types) {
+      launch(decode_located_values_kernel<true>);
+    } else {
+      launch(decode_located_values_kernel<false>);
+    }
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 
@@ -2837,8 +2912,13 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     auto* const d_bases        = d_counts.data() + num_counters;
     auto const paths_per_group = static_cast<size_type>(
       std::clamp<int64_t>(max_sizes_per_scan / num_rows, 1, num_string_paths));
-    string_path_bases_kernel<<<1, 1, 0, stream.get()>>>(
-      d_counts.data(), num_string_paths, paths_per_group, num_rows, d_offsets.data(), d_bases);
+    string_path_bases_kernel<<<1, 1, 0, stream.get()>>>(d_counts.data(),
+                                                        stride,
+                                                        num_string_paths,
+                                                        paths_per_group,
+                                                        num_rows,
+                                                        d_offsets.data(),
+                                                        d_bases);
     CUDF_CUDA_TRY(cudaGetLastError());
     auto const string_sizes =
       device_span<size_type const>{d_sizes.data(), static_cast<std::size_t>(num_string_outputs)};
@@ -2856,7 +2936,7 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   auto const counts = cudf::detail::make_pinned_vector(
     device_span<int64_t const>{d_counts.data(), num_counters}, stream);
   auto const counter = [&](size_type k, int c) {
-    return counts[static_cast<std::size_t>(k) * path_counters + c];
+    return counts[static_cast<std::size_t>(k) * stride + c];
   };
 
   // Allocate each string path's chars now that its total is known, and copy them in one pass
@@ -2901,11 +2981,19 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   // Assemble the outputs in the order the paths were given
   std::vector<std::unique_ptr<column>> output(num_paths);
   if (options.return_statuses) { result.statuses.resize(num_paths); }
+  if (options.return_source_types) { result.source_types.resize(num_paths); }
   for (size_type k = 0; k < num_paths; ++k) {
     auto const path_idx = order[k];
     auto& path_counts   = result.status_counts[path_idx];
     for (int s = 0; s < num_variant_statuses; ++s) {
       path_counts[s] = static_cast<size_type>(counter(k, s));
+    }
+    if (options.return_source_types) {
+      auto& type_counts = result.source_type_counts[path_idx];
+      for (int t = 0; t < num_variant_logical_types; ++t) {
+        type_counts[t] = static_cast<size_type>(counter(k, source_type_counter_start + t));
+      }
+      result.source_types[path_idx] = std::move(source_type_columns[k]);
     }
     auto const null_count = num_rows - path_counts[static_cast<int>(op_status::SUCCESS)];
     auto mask             = null_count > 0
