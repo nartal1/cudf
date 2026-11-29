@@ -40,6 +40,13 @@ public class VariantUtils {
   private static final EnumSet<DType.DTypeEnum> INTEGER_TYPE_IDS = EnumSet.of(
       DType.DTypeEnum.INT8, DType.DTypeEnum.INT16, DType.DTypeEnum.INT32, DType.DTypeEnum.INT64);
 
+  // The target types a path can convert values of other types to with Spark's TRY cast; keep in
+  // sync with cpp/src/io/parquet/experimental/variant_extract.cu:extract_typed_variant_fields.
+  private static final EnumSet<DType.DTypeEnum> TRY_CAST_TYPE_IDS = EnumSet.of(
+      DType.DTypeEnum.BOOL8, DType.DTypeEnum.INT8, DType.DTypeEnum.INT16, DType.DTypeEnum.INT32,
+      DType.DTypeEnum.INT64, DType.DTypeEnum.FLOAT32, DType.DTypeEnum.FLOAT64,
+      DType.DTypeEnum.STRING);
+
   private static void validateIntegerTargetType(DType targetType) {
     Objects.requireNonNull(targetType, "targetType");
     if (!INTEGER_TYPE_IDS.contains(targetType.getTypeId())) {
@@ -618,6 +625,69 @@ public class VariantUtils {
   public static VariantOperationResult[] extractTypedVariantFields(
       ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
       long unknownTypeMask, boolean withStatus, boolean withSourceTypes) {
+    return extractTypedVariantFields(variantStruct, paths, targetTypes, anyWidthInteger, null,
+        unknownTypeMask, withStatus, withSourceTypes);
+  }
+
+  /**
+   * Like {@link #extractTypedVariantFields(ColumnView, String[], DType[], boolean[], long,
+   * boolean, boolean)}, and a path whose {@code sparkTryCast} flag is set converts a value stored
+   * as another type in the same native pass, as Spark's {@code try_variant_get} does: Spark casts
+   * the stored value, typed as BIGINT (every integer width), DOUBLE, FLOAT, DECIMAL(p, s) of the
+   * value or BOOLEAN, to the target with a TRY cast.
+   *
+   * <p>Converted natively:
+   * <ul>
+   *   <li>to BOOL8: integers, DOUBLE, FLOAT and decimals (true when not zero; NaN is true);</li>
+   *   <li>to INT8, INT16, INT32, INT64: integers (range checked); DOUBLE and FLOAT (truncated
+   *       once Spark's range check passes; NaN and infinities fail); decimals (to INT64
+   *       truncated; to the narrower types through the decimal's correctly rounded DOUBLE, as
+   *       Spark does); booleans (1 or 0);</li>
+   *   <li>to FLOAT64 and FLOAT32: integers, DOUBLE (to FLOAT32), FLOAT (to FLOAT64) and booleans;
+   *       decimals when the correctly rounded result is computed exactly (after dropping the
+   *       trailing fractional zeros: an integer in the long range, or an unscaled value below
+   *       2^53 with a scale of at most 22);</li>
+   *   <li>to STRING: booleans ({@code true}, {@code false}), integers ({@code Long.toString}),
+   *       decimals (plain digits with the trailing fractional zeros dropped, as Spark prints a
+   *       Variant decimal: {@code 0.0000001}, {@code 100}) and UUIDs (canonical lowercase
+   *       text).</li>
+   * </ul>
+   *
+   * <p>The status of a row stored as another type is then {@link VariantOperationStatus#SUCCESS}
+   * when it was converted; {@link VariantOperationStatus#OVERFLOW} when Spark's TRY cast gives
+   * null (out of range, NaN or infinity to an integer); {@link
+   * VariantOperationStatus#MALFORMED_VARIANT} when a value of a converted type cannot be read
+   * (a truncated payload, or a decimal with more digits than its width holds or a scale above
+   * that, which Spark rejects); and {@link VariantOperationStatus#TYPE_MISMATCH} when the pair is
+   * not converted natively (DOUBLE or FLOAT to STRING, other decimals to DOUBLE or FLOAT, dates,
+   * timestamps, binary, objects, arrays, and UUIDs to anything but STRING); with
+   * {@code withSourceTypes}, such a row carries its stored type. Every other row has the status
+   * it has without the flag.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array of supported target types, parallel to {@code paths}
+   * @param anyWidthInteger null, or one flag per path; a set flag needs an INT8, INT16, INT32 or
+   *                        INT64 target type
+   * @param sparkTryCast null, or one flag per path; a set flag needs a BOOL8, INT8, INT16,
+   *                     INT32, INT64, FLOAT32, FLOAT64 or STRING target type
+   * @param unknownTypeMask bit {@code i} set marks Variant primitive type ID {@code i} as unknown
+   *                        to the caller; 0 marks none. Only steps before a path's last are
+   *                        checked
+   * @param withStatus whether each result also holds its per-row status column
+   * @param withSourceTypes whether each result also holds its source type column and counts
+   * @return one owning result per path, in path order; the caller must close each element
+   * @throws NullPointerException if a required argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ, a target type is unsupported, a
+   *                                  flagged any-width target type is not a signed integer, or a
+   *                                  flagged TRY cast target type is not one listed above
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] extractTypedVariantFields(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
+      boolean[] sparkTryCast, long unknownTypeMask, boolean withStatus, boolean withSourceTypes) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
     int[] typeIds = new int[paths.length];
@@ -634,8 +704,20 @@ public class VariantUtils {
         }
       }
     }
+    if (sparkTryCast != null) {
+      if (sparkTryCast.length != paths.length) {
+        throw new IllegalArgumentException("sparkTryCast length " + sparkTryCast.length +
+            " does not match paths length " + paths.length);
+      }
+      for (int i = 0; i < paths.length; i++) {
+        if (sparkTryCast[i] && !TRY_CAST_TYPE_IDS.contains(targetTypes[i].getTypeId())) {
+          throw new IllegalArgumentException(
+              "unsupported Variant TRY cast target type: " + targetTypes[i]);
+        }
+      }
+    }
     long[] handles = extractTypedVariantFields(variantStruct.getNativeView(), paths, typeIds,
-        scales, anyWidthInteger, unknownTypeMask, withStatus, withSourceTypes);
+        scales, anyWidthInteger, sparkTryCast, unknownTypeMask, withStatus, withSourceTypes);
     return toTypedResults(handles, paths.length, withStatus, withSourceTypes);
   }
 
@@ -722,6 +804,6 @@ public class VariantUtils {
   // when withSourceTypes.
   private static native long[] extractTypedVariantFields(
       long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
-      boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus,
+      boolean[] anyWidthInteger, boolean[] sparkTryCast, long unknownTypeMask, boolean withStatus,
       boolean withSourceTypes);
 }

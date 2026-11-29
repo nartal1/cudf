@@ -3643,6 +3643,150 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   @Test
+  void typedMultiFieldSparkTryCast() {
+    // Expected values follow CPU Spark 4.1.1's try_variant_get (see the SparkTryCastTest gtests)
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    byte[] uuidBytes = new byte[16];
+    for (int i = 0; i < 16; i++) {
+      uuidBytes[i] = (byte) i;
+    }
+    List<List<Byte>> leaves = Arrays.asList(
+        VariantEncoder.int64(2147483648L),
+        VariantEncoder.float64(2.5),
+        VariantEncoder.float64(Double.NaN),
+        VariantEncoder.decimal8(59999999999999999L, 16),
+        VariantEncoder.decimal4(10, 8),
+        VariantEncoder.bool(true),
+        concat(VariantEncoder.primitiveHeader(20), VariantEncoder.box(uuidBytes)),
+        VariantEncoder.string("12"),
+        VariantEncoder.decimal4(1000000000, 0),
+        VariantEncoder.float32(1.0E20f),
+        VariantEncoder.decimal16(BigInteger.TEN.pow(37), 0));
+    List<StructData> rows = new ArrayList<>();
+    for (List<Byte> leaf : leaves) {
+      rows.add(variant(encoder.metadata(), encoder.object(fields(field("a", leaf)))));
+    }
+    rows.add(null);
+    rows.add(variant(encoder.metadata(),
+        encoder.object(fields(field("b", VariantEncoder.int8(1))))));
+    String[] paths = {"a", "a", "a", "a", "a", "a"};
+    DType[] types = {
+        DType.BOOL8, DType.INT32, DType.INT64, DType.FLOAT64, DType.FLOAT32, DType.STRING};
+    boolean[] tryCast = {true, true, true, true, true, true};
+    VariantOperationStatus ok = VariantOperationStatus.SUCCESS;
+    VariantOperationStatus ovf = VariantOperationStatus.OVERFLOW;
+    VariantOperationStatus tm = VariantOperationStatus.TYPE_MISMATCH;
+    VariantOperationStatus bad = VariantOperationStatus.MALFORMED_VARIANT;
+    VariantOperationStatus rowNull = VariantOperationStatus.ROW_NULL;
+    VariantOperationStatus missing = VariantOperationStatus.MISSING_PATH;
+    int none = VariantOperationResult.NO_SOURCE_TYPE;
+    int dbl = VariantLogicalType.DOUBLE_VALUE.getNativeId();
+    int flt = VariantLogicalType.FLOAT_VALUE.getNativeId();
+    int dec = VariantLogicalType.DECIMAL.getNativeId();
+    int uuid = VariantLogicalType.UUID.getNativeId();
+    int str = VariantLogicalType.STRING.getNativeId();
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, rows.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, null, tryCast, 0, true, true));
+         CloseableArray<VariantOperationResult> plain = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, null, null, 0, true, true));
+         ColumnVector bools = ColumnVector.fromBoxedBooleans(
+             true, true, true, true, true, true, null, null, null, true, true, null, null);
+         ColumnVector ints = ColumnVector.fromBoxedInts(
+             null, 2, null, 6, 0, 1, null, null, null, null, null, null, null);
+         ColumnVector longs = ColumnVector.fromBoxedLongs(
+             2147483648L, 2L, null, 5L, 0L, 1L, null, null, null, null, null, null, null);
+         ColumnVector doubles = ColumnVector.fromBoxedDoubles(
+             2147483648.0, 2.5, Double.NaN, null, 1.0E-7, 1.0, null, null, null,
+             (double) 1.0E20f, null, null, null);
+         ColumnVector floats = ColumnVector.fromBoxedFloats(
+             2.14748365E9f, 2.5f, Float.NaN, null, 1.0E-7f, 1.0f, null, null, null, 1.0E20f,
+             null, null, null);
+         ColumnVector strings = ColumnVector.fromStrings(
+             "2147483648", null, null, "5.9999999999999999", "0.0000001", "true",
+             "00010203-0405-0607-0809-0a0b0c0d0e0f", "12", null, null,
+             "10000000000000000000000000000000000000", null, null);
+         ColumnVector boolStatus = statuses(
+             ok, ok, ok, ok, ok, ok, tm, tm, bad, ok, ok, rowNull, missing);
+         ColumnVector intStatus = statuses(
+             ovf, ok, ovf, ok, ok, ok, tm, tm, bad, ovf, ovf, rowNull, missing);
+         ColumnVector longStatus = statuses(
+             ok, ok, ovf, ok, ok, ok, tm, tm, bad, ovf, ovf, rowNull, missing);
+         ColumnVector doubleStatus = statuses(
+             ok, ok, ok, tm, ok, ok, tm, tm, bad, ok, tm, rowNull, missing);
+         ColumnVector floatStatus = statuses(
+             ok, ok, ok, tm, ok, ok, tm, tm, bad, ok, tm, rowNull, missing);
+         ColumnVector stringStatus = statuses(
+             ok, tm, tm, ok, ok, ok, ok, ok, bad, tm, ok, rowNull, missing)) {
+      ColumnVector[] values = {bools, ints, longs, doubles, floats, strings};
+      ColumnVector[] expectedStatus = {
+          boolStatus, intStatus, longStatus, doubleStatus, floatStatus, stringStatus};
+      int[][] sources = {
+          {none, none, none, none, none, none, uuid, str, none, none, none, none, none},
+          {none, none, none, none, none, none, uuid, str, none, none, none, none, none},
+          {none, none, none, none, none, none, uuid, str, none, none, none, none, none},
+          {none, none, none, dec, none, none, uuid, str, none, none, dec, none, none},
+          {none, none, none, dec, none, none, uuid, str, none, none, dec, none, none},
+          {none, dbl, dbl, none, none, none, none, none, none, flt, none, none, none}};
+      for (int p = 0; p < paths.length; p++) {
+        String name = "a as " + types[p];
+        VariantOperationResult result = got.get(p);
+        assertColumnsAreEqual(values[p], result.getValue(), name);
+        assertStatusColumnsAreEqual(expectedStatus[p], result.getStatus());
+        assertArrayEquals(VariantUtils.countVariantStatuses(expectedStatus[p]),
+            result.getStatusCounts(), name);
+        assertArrayEquals(sources[p], unsignedBytes(result.getSourceTypes()), name);
+        long[] typeCounts = new long[VariantLogicalType.values().length];
+        for (int source : sources[p]) {
+          if (source != none) {
+            typeCounts[source]++;
+          }
+        }
+        assertArrayEquals(typeCounts, result.getSourceTypeCounts(), name);
+        // Only the rows the plain decode found to be of another type change
+        int[] plainStatus = unsignedBytes(plain.get(p).getStatus());
+        int[] tryStatus = unsignedBytes(result.getStatus());
+        for (int row = 0; row < plainStatus.length; row++) {
+          if (plainStatus[row] != tm.getNativeId()) {
+            assertEquals(plainStatus[row], tryStatus[row], name + " row " + row);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void typedMultiFieldSparkTryCastArguments() {
+    String[] paths = {"x", "y"};
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, new DType[] {DType.INT32, DType.STRING}, null, new boolean[] {true}, 0,
+          true, false));
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, new DType[] {DType.INT32, DType.create(DType.DTypeEnum.DECIMAL64, -2)},
+          null, new boolean[] {false, true}, 0, true, false));
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, new DType[] {DType.TIMESTAMP_MICROSECONDS, DType.STRING}, null,
+          new boolean[] {true, true}, 0, true, false));
+      // A flag on a decimal path that is not set is fine, and no flags is the old call
+      DType[] types = {DType.INT32, DType.create(DType.DTypeEnum.DECIMAL64, -2)};
+      try (CloseableArray<VariantOperationResult> flagged = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(
+                   variant, paths, types, null, new boolean[] {true, false}, 0, true, false));
+           CloseableArray<VariantOperationResult> old = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0, true))) {
+        for (int i = 0; i < paths.length; i++) {
+          assertColumnsAreEqual(old.get(i).getValue(), flagged.get(i).getValue());
+          assertStatusColumnsAreEqual(old.get(i).getStatus(), flagged.get(i).getStatus());
+        }
+      }
+    }
+  }
+
+  @Test
   void typedMultiFieldEmptyInputsAndArguments() {
     String[] paths = {"x", "y"};
     DType[] types = {DType.INT32, DType.STRING};

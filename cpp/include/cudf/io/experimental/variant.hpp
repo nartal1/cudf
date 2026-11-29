@@ -264,6 +264,37 @@ struct extract_variant_fields_options {
    */
   std::vector<bool> any_width_integer{};
   /**
+   * @brief Empty, or one flag per path. A set flag makes that path convert a value stored as
+   * another type as Spark's `try_variant_get` does: Spark casts the stored value, typed as
+   * `BIGINT` (every integer width), `DOUBLE`, `FLOAT`, `DECIMAL(p, s)` of the value, `BOOLEAN` and
+   * so on, to the target with `Cast(..., EvalMode.TRY)`. The flagged path's desired type must be
+   * `BOOL8`, `INT8`, `INT16`, `INT32`, `INT64`, `FLOAT32`, `FLOAT64` or `STRING`.
+   *
+   * Converted natively (see `extract_typed_variant_fields` for the statuses):
+   * - to `BOOL8`: integers, `DOUBLE`, `FLOAT` and decimals, true when not zero (NaN is true);
+   * - to the integers: integers, checked against the target's range; `DOUBLE` and `FLOAT`,
+   *   truncated toward zero once Spark's range check passes (`floor(v) <= MAX && ceil(v) >= MIN`,
+   *   so NaN and infinities fail, and a value of 2^63 gives `INT64` max); decimals to `INT64`,
+   *   truncated toward zero; decimals to `INT8`, `INT16` and `INT32` as Spark does, through the
+   *   correctly rounded `DOUBLE` of the decimal, truncated, so that, for example, a decimal just
+   *   below 6 by less than half a `DOUBLE` unit gives 6; booleans, as 1 or 0;
+   * - to `FLOAT64`: integers and `FLOAT` exactly as Java converts them; decimals when the result
+   *   is provably the correctly rounded one (`BigDecimal.doubleValue`): after dropping the
+   *   trailing fractional zeros, scale 0 with a value in the `INT64` range, or an unscaled value
+   *   below 2^53 in magnitude with scale at most 22; booleans as 1 or 0;
+   * - to `FLOAT32`: integers and `DOUBLE`, rounded to nearest even as Java does; decimals in the
+   *   same range as for `FLOAT64`, rounded once more to `FLOAT32` unless the `FLOAT64` result is
+   *   exactly halfway between two `FLOAT32` values; booleans as 1 or 0;
+   * - to `STRING`: booleans (`true`, `false`), integers (`Long.toString`), decimals as Spark's
+   *   cast prints them in `try_variant_get` (the plain digits of the value with its trailing
+   *   fractional zeros dropped, never in scientific notation: `0.0000001`, `100`, `1.5`), and
+   *   UUIDs in their canonical lowercase 8-4-4-4-12 form.
+   *
+   * Other stored types, decimals outside the ranges above, `DOUBLE` and `FLOAT` to `STRING`, and
+   * dates and timestamps are not converted and keep `TYPE_MISMATCH`.
+   */
+  std::vector<bool> spark_try_cast{};
+  /**
    * @brief Primitive type IDs (`variant_primitive_type` values, or any other 6-bit ID) that a
    * path may not step through. Bit `i` set means a path step, that is any step but the last,
    * taken from a primitive value with type ID `i` gives `variant_operation_status::UNKNOWN_TYPE`
@@ -333,6 +364,20 @@ struct extracted_variant_fields {
  * once, and strings are copied straight from the VARIANT values into the output. The per-path
  * status counts and null counts come back with a single synchronization.
  *
+ * With `options.spark_try_cast` set for a path, a value stored as another type is converted in
+ * the same pass as Spark's `try_variant_get` converts it (see
+ * `extract_variant_fields_options::spark_try_cast` for the pairs). The status of such a row is:
+ * - `SUCCESS` when it was converted;
+ * - `OVERFLOW` when Spark's cast gives null for the value (an integer, `DOUBLE`, `FLOAT` or
+ *   decimal out of the target's range, NaN or an infinity to an integer); the value is null, as
+ *   in Spark, and is distinct from a row that was not converted;
+ * - `MALFORMED_VARIANT` when the stored value of a type that would be converted is malformed:
+ *   a truncated payload, or a decimal that Spark rejects when it reads it (more digits than its
+ *   width holds, 9, 18 or 38, or a scale above that);
+ * - `TYPE_MISMATCH` when the pair is not converted natively; the caller converts it, and with
+ *   `options.return_source_types` its stored type is reported as for any `TYPE_MISMATCH` row.
+ * Every other status is as without the flag. `INVALID_CONVERSION` is not produced.
+ *
  * With `options.return_source_types`, the same pass also records the stored type of every
  * `TYPE_MISMATCH` row and counts those rows by stored type, so that a caller can decode them as
  * their own type and convert them, without another pass over the VARIANT values to learn which
@@ -354,9 +399,10 @@ struct extracted_variant_fields {
  *         source types and their counts
  *
  * @throws std::invalid_argument if any path is empty or malformed, if `paths` and `desired_types`
- *         differ in size, if a desired type is unsupported, or if `options.any_width_integer` is
+ *         differ in size, if a desired type is unsupported, if `options.any_width_integer` is
  *         neither empty nor one flag per path or sets a flag for a type that is not a signed
- *         integer
+ *         integer, or if `options.spark_try_cast` is neither empty nor one flag per path or sets
+ *         a flag for a type it does not convert to
  * @throws std::overflow_error if a string path's total bytes exceed the `size_type` limit
  */
 [[nodiscard]] extracted_variant_fields extract_typed_variant_fields(

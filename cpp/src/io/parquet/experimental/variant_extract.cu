@@ -1549,8 +1549,10 @@ void validate_cast_type(data_type desired_type)
   }
 }
 
-// Copies the located value of every (path, row) pair, `Index` being wide enough to count them all
-template <typename Index>
+// Copies the located value of every (path, row) pair, `Index` being wide enough to count them all.
+// With `SkipFormatted`, a pair whose source offset is negative, a string that the fused decode
+// formatted, is not copied
+template <typename Index, bool SkipFormatted = false>
 void copy_located_values(cudf::lists_column_device_view const& values,
                          device_span<size_type const> d_src_offsets,
                          device_span<size_type* const> d_offsets,
@@ -1576,11 +1578,15 @@ void copy_located_values(cudf::lists_column_device_view const& values,
       }));
   auto const size_iter = cuda::make_transform_iterator(
     cuda::counting_iterator<Index>{0},
-    cuda::proclaim_return_type<size_type>([d_off = d_offsets.data(), rows] __device__(Index i) {
-      auto const path    = i / rows;
-      auto const* offset = d_off[path] + (i - path * static_cast<Index>(rows));
-      return offset[1] - offset[0];
-    }));
+    cuda::proclaim_return_type<size_type>(
+      [d_off = d_offsets.data(), d_src = d_src_offsets.data(), rows] __device__(Index i) {
+        if constexpr (SkipFormatted) {
+          if (d_src[i] < 0) { return size_type{0}; }
+        }
+        auto const path    = i / rows;
+        auto const* offset = d_off[path] + (i - path * static_cast<Index>(rows));
+        return offset[1] - offset[0];
+      }));
   // The copy reserves temporary memory for every pair it is given, so pairs are copied in chunks
   auto const num_pairs = d_src_offsets.size();
   for (std::size_t first = 0; first < num_pairs; first += max_pairs_per_copy) {
@@ -2042,18 +2048,28 @@ struct path_decode_target {
   void* data;  // The typed output; unused for strings, whose payloads are copied afterwards
   decode_kind kind;
   int32_t scale;  // The decimal scale; unused otherwise
+  bool try_cast;  // Whether a value stored as another type is converted as Spark's TRY cast does
 };
 
 // Per-path counters the fused decode accumulates: one per status, then the string bytes, then,
-// when source types are asked for, the TYPE_MISMATCH rows of each stored type
-constexpr int path_counters             = num_variant_statuses + 1;
-constexpr int string_bytes_counter      = num_variant_statuses;
-constexpr int source_type_counter_start = path_counters;
+// when a path converts values, the strings it formats, then, when source types are asked for,
+// the TYPE_MISMATCH rows of each stored type
+constexpr int path_counters        = num_variant_statuses + 1;
+constexpr int string_bytes_counter = num_variant_statuses;
 
-// The number of counters each path has
-CUDF_HOST_DEVICE constexpr int counters_per_path(bool source_types)
+struct counter_layout {
+  int formatted_strings;  // The counter of formatted strings, or -1
+  int source_types;       // The counter of the first stored type, or -1
+  int size;               // The number of counters each path has
+};
+
+CUDF_HOST_DEVICE constexpr counter_layout make_counter_layout(bool source_types, bool try_cast)
 {
-  return path_counters + (source_types ? num_variant_logical_types : 0);
+  int const formatted = try_cast ? path_counters : -1;
+  int const sources   = path_counters + (try_cast ? 1 : 0);
+  return {formatted,
+          source_types ? sources : -1,
+          sources + (source_types ? num_variant_logical_types : 0)};
 }
 
 // Each thread of the fused decode handles about this many rows of a path, so that each block's
@@ -2149,6 +2165,501 @@ __device__ void zero_output_row(path_decode_target const& target, size_type row)
   }
 }
 
+// A located value that a path flagged for Spark's TRY cast may convert, decoded as the type Spark
+// gives its literal: every integer width as BIGINT, the decimal with its own precision and scale
+struct try_cast_source {
+  enum class kind : uint8_t {
+    UNHANDLED,  // A type that is not converted natively
+    MALFORMED,  // A type that would be converted, whose payload Spark could not read
+    BOOLEAN,
+    LONG,
+    DOUBLE,  // Also a FLOAT, widened exactly
+    DECIMAL,
+    UUID,
+  };
+  kind type{kind::UNHANDLED};
+  bool boolean{false};
+  int64_t long_value{0};
+  double double_value{0};
+  __int128_t unscaled{0};
+  int scale{0};
+};
+
+__device__ unsigned __int128 magnitude(__int128_t value)
+{
+  auto const bits = static_cast<unsigned __int128>(value);
+  return value < 0 ? -bits : bits;
+}
+
+__device__ unsigned __int128 unsigned_pow10(int exp)
+{
+  return static_cast<unsigned __int128>(
+    numeric::detail::ipow<__int128_t, numeric::Radix::BASE_10>(exp));
+}
+
+// Whether `value` fits in an `int64_t`, where 64-bit arithmetic can replace the slow 128-bit one
+__device__ bool fits_int64(__int128_t value)
+{
+  return value >= cuda::std::numeric_limits<int64_t>::min() &&
+         value <= cuda::std::numeric_limits<int64_t>::max();
+}
+
+/**
+ * @brief Decodes `val` for the TRY cast, as Spark reads it to build the literal it casts. A value
+ * whose payload Spark could not read is `MALFORMED`: a truncated payload, or a decimal that fails
+ * the check Spark makes when it reads one (`VariantUtil.checkDecimal`: at most 9, 18 or 38 digits
+ * and a scale no larger, for the 4, 8 and 16 byte widths).
+ */
+__device__ try_cast_source decode_try_cast_source(device_span<uint8_t const> val)
+{
+  using kind = try_cast_source::kind;
+  try_cast_source src;
+  if (val.empty()) { return src; }
+  auto const btype = decode_basic_type(val[0]);
+  if (btype != basic_type::PRIMITIVE) { return src; }
+  auto const ptype     = static_cast<primitive_type>(variant_value_header(val[0]));
+  auto const malformed = [&] {
+    src.type = kind::MALFORMED;
+    return src;
+  };
+  switch (ptype) {
+    case primitive_type::BOOLEAN_TRUE:
+    case primitive_type::BOOLEAN_FALSE:
+      src.type    = kind::BOOLEAN;
+      src.boolean = ptype == primitive_type::BOOLEAN_TRUE;
+      return src;
+    case primitive_type::INT8:
+    case primitive_type::INT16:
+    case primitive_type::INT32:
+    case primitive_type::INT64: {
+      auto const value = decode_any_width_integer(val);
+      if (!value.has_value()) { return malformed(); }
+      src.type       = kind::LONG;
+      src.long_value = *value;
+      return src;
+    }
+    case primitive_type::FLOAT64: {
+      auto const value = decode_primitive<double>(val);
+      if (!value.has_value()) { return malformed(); }
+      src.type         = kind::DOUBLE;
+      src.double_value = *value;
+      return src;
+    }
+    case primitive_type::FLOAT32: {
+      auto const value = decode_primitive<float>(val);
+      if (!value.has_value()) { return malformed(); }
+      src.type         = kind::DOUBLE;
+      src.double_value = static_cast<double>(*value);
+      return src;
+    }
+    case primitive_type::DECIMAL4:
+    case primitive_type::DECIMAL8:
+    case primitive_type::DECIMAL16: {
+      auto const width = variant_decimal_unscaled_width(ptype);
+      if (cuda::std::cmp_less(val.size(), variant_header_bytes + 1 + width)) { return malformed(); }
+      int const scale           = val[variant_header_bytes];
+      int const max_precision   = width == 4 ? 9 : (width == 8 ? 18 : 38);
+      auto const* data          = val.data() + variant_header_bytes + 1;
+      __int128_t const unscaled = width == 4   ? cudf::io::unaligned_load<int32_t>(data)
+                                  : width == 8 ? cudf::io::unaligned_load<int64_t>(data)
+                                               : cudf::io::unaligned_load<__int128_t>(data);
+      // 10^9 and 10^18 fit in 64 bits; a 16-byte value is compared in 128 bits
+      bool const too_many_digits =
+        width == 16
+          ? magnitude(unscaled) >= unsigned_pow10(max_precision)
+          : static_cast<uint64_t>(magnitude(unscaled)) >=
+              (width == 4 ? uint64_t{1'000'000'000} : uint64_t{1'000'000'000'000'000'000});
+      if (scale > max_precision || too_many_digits) { return malformed(); }
+      src.type     = kind::DECIMAL;
+      src.unscaled = unscaled;
+      src.scale    = scale;
+      return src;
+    }
+    // Spark reads a UUID's payload only to print it, so `try_cast_to_string` checks its size
+    case primitive_type::UUID: src.type = kind::UUID; return src;
+    default: return src;
+  }
+}
+
+// Drops the trailing fractional zeros of a decimal, as `BigDecimal.stripTrailingZeros` does for a
+// nonnegative scale
+__device__ void strip_trailing_zeros(__int128_t& unscaled, int& scale)
+{
+  if (unscaled == 0) {
+    scale = 0;
+    return;
+  }
+  if (fits_int64(unscaled)) {
+    auto value = static_cast<int64_t>(unscaled);
+    while (scale > 0 && value % 10 == 0) {
+      value /= 10;
+      --scale;
+    }
+    unscaled = value;
+    return;
+  }
+  while (scale > 0 && unscaled % 10 == 0) {
+    unscaled /= 10;
+    --scale;
+  }
+}
+
+// The largest power of ten a double holds exactly, and that power for `exp` in [0, 22]
+constexpr int max_exact_pow10 = 22;
+
+__device__ double exact_pow10(int exp)
+{
+  constexpr double pow10[max_exact_pow10 + 1] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                                 1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                                 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  return pow10[exp];
+}
+
+/**
+ * @brief The correctly rounded `double` of a decimal, as `BigDecimal.doubleValue` gives it, when
+ * it can be computed exactly here: after the trailing zeros are dropped, an integer in the
+ * `int64_t` range (one rounding of an exact integer), or an unscaled value below 2^53 in magnitude
+ * with a scale of at most 22 (one correctly rounded division of two exact `double`s); else nullopt
+ */
+__device__ cuda::std::optional<double> decimal_to_double(__int128_t unscaled, int scale)
+{
+  strip_trailing_zeros(unscaled, scale);
+  if (scale == 0) {
+    if (!fits_int64(unscaled)) { return cuda::std::nullopt; }
+    return __ll2double_rn(static_cast<long long>(unscaled));
+  }
+  constexpr __int128_t max_exact = __int128_t{1} << 53;
+  if (scale > max_exact_pow10 || unscaled >= max_exact || unscaled <= -max_exact) {
+    return cuda::std::nullopt;
+  }
+  return __ddiv_rn(__ll2double_rn(static_cast<long long>(unscaled)), exact_pow10(scale));
+}
+
+/**
+ * @brief The correctly rounded `float` of a decimal, as `BigDecimal.floatValue` gives it, when it
+ * can be computed exactly here: an integer in the `int64_t` range (one rounding), or the `float`
+ * of `decimal_to_double`'s result unless that `double` is exactly halfway between two `float`s and
+ * was rounded (rounding twice can only differ from rounding once there); else nullopt
+ */
+__device__ cuda::std::optional<float> decimal_to_float(__int128_t unscaled, int scale)
+{
+  strip_trailing_zeros(unscaled, scale);
+  if (scale == 0 && fits_int64(unscaled)) {
+    return __ll2float_rn(static_cast<long long>(unscaled));
+  }
+  auto const as_double = decimal_to_double(unscaled, scale);
+  if (!as_double.has_value()) { return cuda::std::nullopt; }
+  auto const d = *as_double;
+  auto const f = __double2float_rn(d);
+  // Every decimal is below 10^38 in magnitude, so `f` is finite
+  if (static_cast<double>(f) != d) {
+    constexpr float inf = cuda::std::numeric_limits<float>::infinity();
+    auto const other    = nextafterf(f, d > static_cast<double>(f) ? inf : -inf);
+    if ((static_cast<double>(f) + static_cast<double>(other)) / 2 == d) {
+      // `d` is a halfway point. When the division was exact it is the decimal itself, and rounding
+      // it to nearest even is right; the fused multiply-add's residual is zero exactly then, since
+      // the dividend and the divisor are exact doubles
+      auto const residual =
+        fma(d, exact_pow10(scale), -__ll2double_rn(static_cast<long long>(unscaled)));
+      if (residual != 0) { return cuda::std::nullopt; }
+    }
+  }
+  return f;
+}
+
+/**
+ * @brief Spark's TRY cast of a `DOUBLE` (or a widened `FLOAT`) to an integer: null unless
+ * `floor(v) <= MAX && ceil(v) >= MIN` for `INT` (`BIGINT` for `int64_t`), then the value truncated
+ * toward zero (Java's `(long) v`, which gives `Long.MAX_VALUE` for 2^63), and for `SMALLINT` and
+ * `TINYINT` null unless that `INT` fits
+ */
+template <variant_int T>
+__device__ cuda::std::optional<T> double_to_integral(double value)
+{
+  if constexpr (cuda::std::is_same_v<T, int64_t>) {
+    constexpr double two_63 = 9223372036854775808.0;
+    if (!(floor(value) <= two_63 && ceil(value) >= -two_63)) { return cuda::std::nullopt; }
+    if (value >= two_63) { return cuda::std::numeric_limits<int64_t>::max(); }
+    return static_cast<int64_t>(value);
+  } else {
+    if (!(floor(value) <= 2147483647.0 && ceil(value) >= -2147483648.0)) {
+      return cuda::std::nullopt;
+    }
+    auto const as_int = static_cast<int32_t>(value);
+    if (!cuda::std::in_range<T>(as_int)) { return cuda::std::nullopt; }
+    return static_cast<T>(as_int);
+  }
+}
+
+/**
+ * @brief Spark's TRY cast of a decimal to an integer. To `BIGINT` the value is truncated toward
+ * zero (`BigDecimal.toBigInteger().longValueExact()`). To `INT`, `SMALLINT` and `TINYINT` Spark
+ * (`Decimal.roundToInt`) converts the decimal to its correctly rounded `double` and then truncates
+ * that as `double_to_integral` does. Truncating the `double` gives the truncated decimal `n`, or
+ * `n + 1` in magnitude when the value lies within half a `double` unit below `n + 1`; that is
+ * decided here exactly, for any precision and scale.
+ */
+template <variant_int T>
+__device__ cuda::std::optional<T> decimal_to_integral(__int128_t unscaled, int scale)
+{
+  if constexpr (cuda::std::is_same_v<T, int64_t>) {
+    auto const truncated = divide_pow10(unscaled, scale);
+    if (!cuda::std::in_range<int64_t>(truncated)) { return cuda::std::nullopt; }
+    return static_cast<int64_t>(truncated);
+  } else {
+    constexpr uint64_t two_31 = uint64_t{1} << 31;
+    // The doubles just below `truncated + 1` are `2^(p - 53)` apart, `p` being the bit width of
+    // `truncated`; the value rounds up to `truncated + 1` (an even double, so ties go up) when
+    // `(divisor - fraction) / divisor <= 2^(p - 54)`
+    auto const rounds_up = [](auto divisor, auto fraction, uint64_t truncated) {
+      auto const shift = 54 - static_cast<int>(cuda::std::bit_width(truncated));
+      return fraction != 0 && divisor - fraction <= (divisor >> shift);
+    };
+    auto const mag = magnitude(unscaled);
+    uint64_t truncated{};
+    // 10^19 is the largest power of ten in 64 bits
+    if (mag <= cuda::std::numeric_limits<uint64_t>::max() && scale <= 19) {
+      auto const small   = static_cast<uint64_t>(mag);
+      auto const divisor = numeric::detail::ipow<uint64_t, numeric::Radix::BASE_10>(scale);
+      truncated          = small / divisor;
+      if (truncated > two_31) { return cuda::std::nullopt; }
+      if (rounds_up(divisor, small % divisor, truncated)) { ++truncated; }
+    } else {
+      auto const divisor = unsigned_pow10(scale);
+      auto const whole   = mag / divisor;
+      if (whole > two_31) { return cuda::std::nullopt; }
+      truncated = static_cast<uint64_t>(whole);
+      if (rounds_up(divisor, mag % divisor, truncated)) { ++truncated; }
+    }
+    bool const negative = unscaled < 0;
+    // floor(d) <= INT_MAX for a positive value, ceil(d) >= INT_MIN for a negative one
+    if (truncated > (negative ? two_31 : two_31 - 1)) { return cuda::std::nullopt; }
+    auto const value =
+      negative ? -static_cast<int64_t>(truncated) : static_cast<int64_t>(truncated);
+    if (!cuda::std::in_range<T>(value)) { return cuda::std::nullopt; }
+    return static_cast<T>(value);
+  }
+}
+
+// The status and output of a converted row whose output is a fixed-width `T`
+template <typename T>
+__device__ op_status store_converted(cuda::std::optional<T> value, void* data, size_type row)
+{
+  static_cast<T*>(data)[row] = value.value_or(T{});
+  return value.has_value() ? op_status::SUCCESS : op_status::OVERFLOW;
+}
+
+// Spark's TRY cast of `src` to the integer `T`, or nullopt when the pair is not converted here
+template <variant_int T>
+__device__ cuda::std::optional<op_status> try_cast_to_integral(try_cast_source const& src,
+                                                               void* data,
+                                                               size_type row)
+{
+  using kind = try_cast_source::kind;
+  switch (src.type) {
+    case kind::BOOLEAN: return store_converted<T>(static_cast<T>(src.boolean ? 1 : 0), data, row);
+    case kind::LONG:
+      return store_converted<T>(cuda::std::in_range<T>(src.long_value)
+                                  ? cuda::std::optional<T>{static_cast<T>(src.long_value)}
+                                  : cuda::std::nullopt,
+                                data,
+                                row);
+    case kind::DOUBLE:
+      return store_converted<T>(double_to_integral<T>(src.double_value), data, row);
+    case kind::DECIMAL:
+      return store_converted<T>(decimal_to_integral<T>(src.unscaled, src.scale), data, row);
+    default: return cuda::std::nullopt;
+  }
+}
+
+/**
+ * @brief Converts the value of a row that the plain decode found to be of another type, for a
+ * fixed-width path flagged for Spark's TRY cast. Writes the output element and returns the
+ * row's status: `SUCCESS`, `OVERFLOW` (Spark's cast gives null), `MALFORMED_VARIANT`, or
+ * `TYPE_MISMATCH` when the pair is not converted here (the output is then zero).
+ */
+__device__ op_status try_cast_fixed_width_row(path_decode_target const& target,
+                                              device_span<uint8_t const> val,
+                                              size_type row)
+{
+  using kind     = try_cast_source::kind;
+  auto const src = decode_try_cast_source(val);
+  if (src.type == kind::MALFORMED) { return op_status::MALFORMED_VARIANT; }
+  cuda::std::optional<op_status> status;
+  switch (target.kind) {
+    case decode_kind::INT8:
+    case decode_kind::ANY_WIDTH_INT8:
+      status = try_cast_to_integral<int8_t>(src, target.data, row);
+      break;
+    case decode_kind::INT16:
+    case decode_kind::ANY_WIDTH_INT16:
+      status = try_cast_to_integral<int16_t>(src, target.data, row);
+      break;
+    case decode_kind::INT32:
+    case decode_kind::ANY_WIDTH_INT32:
+      status = try_cast_to_integral<int32_t>(src, target.data, row);
+      break;
+    case decode_kind::INT64:
+    case decode_kind::ANY_WIDTH_INT64:
+      status = try_cast_to_integral<int64_t>(src, target.data, row);
+      break;
+    case decode_kind::BOOL8: {
+      bool value = false;
+      switch (src.type) {
+        case kind::LONG: value = src.long_value != 0; break;
+        // NaN is not zero, so it is true
+        case kind::DOUBLE: value = src.double_value != 0; break;
+        case kind::DECIMAL: value = src.unscaled != 0; break;
+        default: return op_status::TYPE_MISMATCH;
+      }
+      status = store_converted<bool>(value, target.data, row);
+      break;
+    }
+    case decode_kind::FLOAT64: {
+      cuda::std::optional<double> value;
+      switch (src.type) {
+        case kind::BOOLEAN: value = src.boolean ? 1.0 : 0.0; break;
+        case kind::LONG: value = __ll2double_rn(src.long_value); break;
+        case kind::DOUBLE: value = src.double_value; break;  // A FLOAT, widened exactly
+        case kind::DECIMAL:
+          value = decimal_to_double(src.unscaled, src.scale);
+          if (!value.has_value()) { return op_status::TYPE_MISMATCH; }
+          break;
+        default: return op_status::TYPE_MISMATCH;
+      }
+      status = store_converted<double>(value, target.data, row);
+      break;
+    }
+    case decode_kind::FLOAT32: {
+      cuda::std::optional<float> value;
+      switch (src.type) {
+        case kind::BOOLEAN: value = src.boolean ? 1.0f : 0.0f; break;
+        case kind::LONG: value = __ll2float_rn(src.long_value); break;
+        case kind::DOUBLE: value = __double2float_rn(src.double_value); break;
+        case kind::DECIMAL:
+          value = decimal_to_float(src.unscaled, src.scale);
+          if (!value.has_value()) { return op_status::TYPE_MISMATCH; }
+          break;
+        default: return op_status::TYPE_MISMATCH;
+      }
+      status = store_converted<float>(value, target.data, row);
+      break;
+    }
+    default: break;
+  }
+  return status.value_or(op_status::TYPE_MISMATCH);
+}
+
+// The number of decimal digits of `value`, at least 1
+__device__ int decimal_digits(unsigned __int128 value)
+{
+  int digits = 1;
+  while (value > cuda::std::numeric_limits<uint64_t>::max()) {
+    value /= 10;
+    ++digits;
+  }
+  for (auto small = static_cast<uint64_t>(value); small >= 10; small /= 10) {
+    ++digits;
+  }
+  return digits;
+}
+
+/**
+ * @brief Formats a decimal as Spark's TRY cast to `STRING` prints the decimal of a VARIANT: the
+ * value with its trailing fractional zeros dropped (`Variant.getDecimal`), in plain notation
+ * (`Decimal.toPlainString`, since the TRY cast prints decimals as ANSI casts do).
+ *
+ * @return The length; the characters are written to `out` unless it is null
+ */
+__device__ size_type format_decimal(__int128_t unscaled, int scale, char* out)
+{
+  strip_trailing_zeros(unscaled, scale);
+  bool const negative = unscaled < 0;
+  auto mag            = magnitude(unscaled);
+  int const digits    = cuda::std::max(decimal_digits(mag), scale + 1);
+  auto const length   = static_cast<size_type>(negative + digits + (scale > 0 ? 1 : 0));
+  if (out == nullptr) { return length; }
+  auto* p = out + length;
+  for (int i = 0; i < digits; ++i) {
+    if (i == scale && scale > 0) { *--p = '.'; }
+    // 64-bit division once the value fits, since 128-bit division is a slow software sequence
+    if (mag <= cuda::std::numeric_limits<uint64_t>::max()) {
+      auto small = static_cast<uint64_t>(mag);
+      *--p       = static_cast<char>('0' + small % 10);
+      mag        = small / 10;
+    } else {
+      *--p = static_cast<char>('0' + static_cast<int>(mag % 10));
+      mag /= 10;
+    }
+  }
+  if (negative) { *--p = '-'; }
+  return length;
+}
+
+// Formats an integer as `Long.toString` does; returns the length, writing to `out` unless null
+__device__ size_type format_long(int64_t value, char* out)
+{
+  bool const negative = value < 0;
+  auto mag   = negative ? uint64_t{0} - static_cast<uint64_t>(value) : static_cast<uint64_t>(value);
+  int digits = 1;
+  for (auto rest = mag; rest >= 10; rest /= 10) {
+    ++digits;
+  }
+  auto const length = static_cast<size_type>(negative + digits);
+  if (out == nullptr) { return length; }
+  auto* p = out + length;
+  for (int i = 0; i < digits; ++i) {
+    *--p = static_cast<char>('0' + mag % 10);
+    mag /= 10;
+  }
+  if (negative) { *--p = '-'; }
+  return length;
+}
+
+// The payload of a UUID, and the length of its canonical text: 32 hexadecimal digits and 4 dashes
+constexpr size_type uuid_bytes       = 16;
+constexpr size_type uuid_text_length = 36;
+
+// Formats the 16 big-endian bytes of a UUID as `java.util.UUID.toString` does
+__device__ void format_uuid(uint8_t const* bytes, char* out)
+{
+  constexpr char hex[] = "0123456789abcdef";
+  for (int i = 0; i < 16; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) { *out++ = '-'; }
+    *out++ = hex[bytes[i] >> 4];
+    *out++ = hex[bytes[i] & 0xf];
+  }
+}
+
+/**
+ * @brief Spark's TRY cast to `STRING` of a value that is not a string: its length, and its text
+ * written to `out` unless it is null. The status is `SUCCESS`, `MALFORMED_VARIANT`, or
+ * `TYPE_MISMATCH` when the value's type is not formatted here.
+ */
+__device__ cuda::std::pair<op_status, size_type> try_cast_to_string(device_span<uint8_t const> val,
+                                                                    char* out)
+{
+  using kind     = try_cast_source::kind;
+  auto const src = decode_try_cast_source(val);
+  switch (src.type) {
+    case kind::MALFORMED: return {op_status::MALFORMED_VARIANT, 0};
+    case kind::BOOLEAN: {
+      size_type const length = src.boolean ? 4 : 5;
+      if (out != nullptr) { cuda::std::memcpy(out, src.boolean ? "true" : "false", length); }
+      return {op_status::SUCCESS, length};
+    }
+    case kind::LONG: return {op_status::SUCCESS, format_long(src.long_value, out)};
+    case kind::DECIMAL: return {op_status::SUCCESS, format_decimal(src.unscaled, src.scale, out)};
+    case kind::UUID:
+      if (cuda::std::cmp_less(val.size(), variant_header_bytes + uuid_bytes)) {
+        return {op_status::MALFORMED_VARIANT, 0};
+      }
+      if (out != nullptr) { format_uuid(val.data() + variant_header_bytes, out); }
+      return {op_status::SUCCESS, uuid_text_length};
+    default: return {op_status::TYPE_MISMATCH, 0};
+  }
+}
+
 /**
  * @brief Decodes the located value of every (path, row) pair into its final status and output.
  *
@@ -2162,15 +2673,21 @@ __device__ void zero_output_row(path_decode_target const& target, size_type row)
  * source offset are replaced by the string's length (0 for a null row) and the offset of its
  * payload within the row's value, so that a scan and the batched copy produce the strings column.
  *
- * `d_counts[path * counters_per_path(SourceTypes) + s]` accumulates the rows of each status `s`,
- * and slot `string_bytes_counter` the total string length of a string path. The counts must start
- * at zero.
+ * `d_counts[path * layout.size + s]`, `layout` being `make_counter_layout(SourceTypes,
+ * TryCast)`, accumulates the rows of each status `s`, and slot `string_bytes_counter` the total
+ * string length of a string path. The counts must start at zero.
+ *
+ * With `TryCast`, a path whose `try_cast` is set converts a row that the plain decode finds to be
+ * of another type as Spark's TRY cast does (`try_cast_fixed_width_row`, `try_cast_to_string`). A
+ * string formatted that way has its length in `d_sizes` and, in `d_src_offsets`, `-1 -` the offset
+ * of its value within the row's value, so that the copy skips it and
+ * `write_formatted_strings_kernel` writes it; slot `layout.formatted_strings` counts them.
  *
  * With `SourceTypes`, each row of `d_source_types[path]` is set to the `variant_logical_type` of
  * the located value when the final status is `TYPE_MISMATCH`, else to `variant_no_source_type`,
- * and slot `source_type_counter_start + t` counts the `TYPE_MISMATCH` rows of stored type `t`.
+ * and slot `layout.source_types + t` counts the `TYPE_MISMATCH` rows of stored type `t`.
  */
-template <bool SourceTypes>
+template <bool SourceTypes, bool TryCast>
 CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   cudf::lists_column_device_view values,
   device_span<path_decode_target const> targets,
@@ -2181,7 +2698,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   device_span<uint8_t* const> d_source_types,
   int64_t* d_counts)
 {
-  constexpr int num_counters = counters_per_path(SourceTypes);
+  constexpr auto layout      = make_counter_layout(SourceTypes, TryCast);
+  constexpr int num_counters = layout.size;
 
   auto const num_rows  = values.size();
   auto const num_paths = static_cast<size_type>(targets.size());
@@ -2202,7 +2720,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
     __syncthreads();
 
     cuda::std::array<size_type, num_variant_statuses> counts{};
-    int64_t string_bytes = 0;
+    int64_t string_bytes                         = 0;
+    [[maybe_unused]] size_type formatted_strings = 0;
     // A thread counts its TYPE_MISMATCH rows by stored type a run of one type at a time, so that
     // rows of one type, the usual case, cost one shared-memory add per thread and path
     [[maybe_unused]] uint8_t run_type     = variant_no_source_type;
@@ -2210,7 +2729,7 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
     [[maybe_unused]] auto const flush_run = [&] {
       if (run_count > 0) {
         cuda::atomic_ref<int64_t, cuda::thread_scope_block>{
-          block_counts[source_type_counter_start + run_type]}
+          block_counts[layout.source_types + run_type]}
           .fetch_add(run_count, cuda::std::memory_order_relaxed);
         run_count = 0;
       }
@@ -2236,9 +2755,26 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
             } else {
               d_sizes[out] = 0;
               st           = cast_status_for_string(val);
+              if constexpr (TryCast) {
+                if (target.try_cast && st == op_status::TYPE_MISMATCH) {
+                  auto const [cast_status, length] = try_cast_to_string(val, nullptr);
+                  st                               = cast_status;
+                  if (st == op_status::SUCCESS) {
+                    d_sizes[out]       = length;
+                    d_src_offsets[out] = -1 - static_cast<size_type>(val.data() - row_val.data());
+                    string_bytes += length;
+                    ++formatted_strings;
+                  }
+                }
+              }
             }
           } else {
             st = decode_located_row(target, val, r);
+            if constexpr (TryCast) {
+              if (target.try_cast && st == op_status::TYPE_MISMATCH) {
+                st = try_cast_fixed_width_row(target, val, r);
+              }
+            }
           }
           if constexpr (SourceTypes) {
             if (st == op_status::TYPE_MISMATCH) {
@@ -2284,6 +2820,16 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
           value, cuda::std::memory_order_relaxed);
       }
     }
+    if constexpr (TryCast) {
+      auto value = formatted_strings;
+      for (int offset = cudf::detail::warp_size / 2; offset > 0; offset /= 2) {
+        value += __shfl_down_sync(0xffff'ffffu, value, offset);
+      }
+      if (lane == 0 && value != 0) {
+        cuda::atomic_ref<int64_t, cuda::thread_scope_block>{block_counts[layout.formatted_strings]}
+          .fetch_add(value, cuda::std::memory_order_relaxed);
+      }
+    }
     __syncthreads();
     if (threadIdx.x < num_counters && block_counts[threadIdx.x] != 0) {
       cuda::atomic_ref<int64_t, cuda::thread_scope_device>{
@@ -2320,6 +2866,35 @@ CUDF_KERNEL void string_path_bases_kernel(int64_t const* d_counts,
     // A total past size_type is rejected on the host before the column is returned
     d_offsets[path][num_rows] = static_cast<size_type>(total);
     base += total;
+  }
+}
+
+/**
+ * @brief Writes the strings that the fused decode formatted (those whose source offset it set
+ * negative) into each string path's chars, at the offsets the scan produced. The copy of the other
+ * strings skips them.
+ */
+CUDF_KERNEL __launch_bounds__(block_size) void write_formatted_strings_kernel(
+  cudf::lists_column_device_view values,
+  device_span<size_type const> d_src_offsets,
+  size_type* const* d_offsets,
+  uint8_t* const* d_chars,
+  size_type num_rows)
+{
+  auto const num_pairs = static_cast<int64_t>(d_src_offsets.size());
+  for (auto i = cudf::detail::grid_1d::global_thread_id(); i < num_pairs;
+       i += cudf::detail::grid_1d::grid_stride()) {
+    auto const src = d_src_offsets[i];
+    if (src >= 0) { continue; }
+    auto const path  = static_cast<size_type>(i / num_rows);
+    auto const row   = static_cast<size_type>(i % num_rows);
+    auto const begin = d_offsets[path][row];
+    // The source offset of a row that is not valid is never set, so only its size tells it apart
+    if (d_offsets[path][row + 1] == begin) { continue; }
+    auto const row_val = list_row_span(values, row);
+    auto const offset  = static_cast<std::size_t>(-1 - src);
+    auto const val     = row_val.subspan(offset, row_val.size() - offset);
+    try_cast_to_string(val, reinterpret_cast<char*>(d_chars[path] + begin));
   }
 }
 
@@ -2745,16 +3320,38 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     options.any_width_integer.empty() || options.any_width_integer.size() == paths.size(),
     "any-width integer flags must be empty or one per path",
     std::invalid_argument);
+  CUDF_EXPECTS(options.spark_try_cast.empty() || options.spark_try_cast.size() == paths.size(),
+               "Spark TRY cast flags must be empty or one per path",
+               std::invalid_argument);
 
   auto const num_paths = static_cast<size_type>(paths.size());
   auto const num_rows  = variant_column.size();
 
   std::vector<decode_kind> kinds(num_paths);
+  std::vector<bool> try_cast(num_paths, false);
   for (size_type path_idx = 0; path_idx < num_paths; ++path_idx) {
     kinds[path_idx] =
       decode_kind_of(desired_types[path_idx],
                      !options.any_width_integer.empty() && options.any_width_integer[path_idx]);
+    try_cast[path_idx] = !options.spark_try_cast.empty() && options.spark_try_cast[path_idx];
+    if (try_cast[path_idx]) {
+      switch (desired_types[path_idx].id()) {
+        case type_id::BOOL8:
+        case type_id::INT8:
+        case type_id::INT16:
+        case type_id::INT32:
+        case type_id::INT64:
+        case type_id::FLOAT32:
+        case type_id::FLOAT64:
+        case type_id::STRING: break;
+        default:
+          CUDF_FAIL("Spark TRY cast flags need a BOOL8, integer, float or STRING type, found " +
+                      cudf::type_to_name(desired_types[path_idx]),
+                    std::invalid_argument);
+      }
+    }
   }
+  bool const any_try_cast = std::ranges::any_of(try_cast, std::identity{});
 
   extracted_variant_fields result;
   result.status_counts.resize(num_paths);
@@ -2849,7 +3446,7 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     } else {
       data.emplace_back(static_cast<std::size_t>(num_rows) * cudf::size_of(type), stream, mr);
     }
-    targets.push_back({data.back().data(), kinds[path_idx], type.scale()});
+    targets.push_back({data.back().data(), kinds[path_idx], type.scale(), try_cast[path_idx]});
   }
 
   // Everything the device reads from the host is staged with one copy
@@ -2879,7 +3476,8 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
 
   // Status counts, string byte totals and source type counts of every path, and the string paths'
   // byte bases, share a buffer so that the counters come back with a single readback
-  auto const stride       = counters_per_path(options.return_source_types);
+  auto const layout       = make_counter_layout(options.return_source_types, any_try_cast);
+  auto const stride       = layout.size;
   auto const num_counters = static_cast<std::size_t>(num_paths) * stride;
   auto d_counts           = cudf::detail::make_zeroed_device_uvector_async<int64_t>(
     num_counters + num_string_paths, stream, temp_mr);
@@ -2900,9 +3498,15 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
                                                     d_counts.data());
     };
     if (options.return_source_types) {
-      launch(decode_located_values_kernel<true>);
+      if (any_try_cast) {
+        launch(decode_located_values_kernel<true, true>);
+      } else {
+        launch(decode_located_values_kernel<true, false>);
+      }
+    } else if (any_try_cast) {
+      launch(decode_located_values_kernel<false, true>);
     } else {
-      launch(decode_located_values_kernel<false>);
+      launch(decode_located_values_kernel<false, false>);
     }
     CUDF_CUDA_TRY(cudaGetLastError());
   }
@@ -2943,7 +3547,8 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   std::vector<rmm::device_buffer> chars;
   if (num_string_paths > 0) {
     auto h_out = cudf::detail::make_pinned_vector_async<uint8_t*>(num_string_paths, stream);
-    int64_t all_paths_bytes = 0;
+    int64_t all_paths_bytes   = 0;
+    int64_t formatted_strings = 0;
     for (size_type k = 0; k < num_string_paths; ++k) {
       auto const total_bytes = counter(k, string_bytes_counter);
       CUDF_EXPECTS(total_bytes <= std::numeric_limits<size_type>::max(),
@@ -2952,28 +3557,42 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
       chars.emplace_back(static_cast<std::size_t>(total_bytes), stream, mr);
       h_out[k] = static_cast<uint8_t*>(chars.back().data());
       all_paths_bytes += total_bytes;
+      if (layout.formatted_strings >= 0) {
+        formatted_strings += counter(k, layout.formatted_strings);
+      }
     }
     if (all_paths_bytes > 0) {
       auto const d_out = cudf::detail::make_device_uvector_async(h_out, stream, temp_mr);
       auto const string_src_offsets = device_span<size_type const>{
         d_src_offsets.data(), static_cast<std::size_t>(num_string_outputs)};
       auto const string_offsets = d_offsets.first(num_string_paths);
-      if (num_string_outputs <= std::numeric_limits<size_type>::max()) {
-        copy_located_values<size_type>(input.values(),
-                                       string_src_offsets,
-                                       string_offsets,
-                                       d_out,
-                                       num_rows,
-                                       stream,
-                                       resources.as_temporary());
+      auto const copy           = [&]<typename Index, bool SkipFormatted>() {
+        copy_located_values<Index, SkipFormatted>(input.values(),
+                                                  string_src_offsets,
+                                                  string_offsets,
+                                                  d_out,
+                                                  num_rows,
+                                                  stream,
+                                                  resources.as_temporary());
+      };
+      bool const fits_size_type = num_string_outputs <= std::numeric_limits<size_type>::max();
+      if (formatted_strings == 0) {
+        if (fits_size_type) {
+          copy.template operator()<size_type, false>();
+        } else {
+          copy.template operator()<int64_t, false>();
+        }
       } else {
-        copy_located_values<int64_t>(input.values(),
-                                     string_src_offsets,
-                                     string_offsets,
-                                     d_out,
-                                     num_rows,
-                                     stream,
-                                     resources.as_temporary());
+        if (fits_size_type) {
+          copy.template operator()<size_type, true>();
+        } else {
+          copy.template operator()<int64_t, true>();
+        }
+        // The formatted strings are written where the copy left room for them
+        auto const grid = cudf::detail::grid_1d{num_string_outputs, block_size};
+        write_formatted_strings_kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
+          input.values(), string_src_offsets, d_offsets.data(), d_out.data(), num_rows);
+        CUDF_CUDA_TRY(cudaGetLastError());
       }
     }
   }
@@ -2991,7 +3610,7 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     if (options.return_source_types) {
       auto& type_counts = result.source_type_counts[path_idx];
       for (int t = 0; t < num_variant_logical_types; ++t) {
-        type_counts[t] = static_cast<size_type>(counter(k, source_type_counter_start + t));
+        type_counts[t] = static_cast<size_type>(counter(k, layout.source_types + t));
       }
       result.source_types[path_idx] = std::move(source_type_columns[k]);
     }
