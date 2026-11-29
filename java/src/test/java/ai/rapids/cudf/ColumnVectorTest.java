@@ -7092,4 +7092,212 @@ void testGetJSONObjectWithInvalidQueries() {
         assertColumnsAreEqual(expected, actual);
     }
   }
+
+  private static long utf8Length(String... values) {
+    long length = 0;
+    for (String value : values) {
+      if (value != null) {
+        length += value.getBytes(StandardCharsets.UTF_8).length;
+      }
+    }
+    return length;
+  }
+
+  private static long bufferLength(BaseDeviceMemoryBuffer buffer) {
+    return buffer == null ? 0 : buffer.getLength();
+  }
+
+  /**
+   * Check the buffers a strings column reports against its values: the data length is the
+   * number of UTF-8 bytes of the values and the data holds exactly those bytes, the offsets hold
+   * one entry more than the rows, and the null count, the host copy and the values match.
+   */
+  private static void assertStringColumnBuffers(ColumnVector cv, String... values) {
+    assertEquals(DType.STRING, cv.getType());
+    assertEquals(values.length, cv.getRowCount());
+    long chars = utf8Length(values);
+    assertEquals(chars, bufferLength(cv.getData()));
+    assertEquals(chars, bufferLength(cv.getDeviceBufferFor(BufferType.DATA)));
+    if (chars > 0) {
+      StringBuilder all = new StringBuilder();
+      for (String value : values) {
+        if (value != null) {
+          all.append(value);
+        }
+      }
+      byte[] expectedBytes = all.toString().getBytes(StandardCharsets.UTF_8);
+      byte[] actualBytes = new byte[expectedBytes.length];
+      try (HostMemoryBuffer host = HostMemoryBuffer.allocate(chars)) {
+        host.copyFromDeviceBuffer(cv.getData());
+        host.getBytes(actualBytes, 0, 0, actualBytes.length);
+      }
+      assertArrayEquals(expectedBytes, actualBytes);
+    }
+    if (values.length > 0) {
+      assertEquals(4L * (values.length + 1), bufferLength(cv.getOffsets()));
+    }
+    long nulls = Arrays.stream(values).filter(v -> v == null).count();
+    assertEquals(nulls, cv.getNullCount());
+    if (nulls > 0) {
+      assertTrue(cv.hasValidityVector());
+    }
+    assertTrue(cv.getDeviceMemorySize() >= chars + bufferLength(cv.getOffsets()));
+    try (HostColumnVector host = cv.copyToHost()) {
+      assertEquals(values.length, host.getRowCount());
+      assertEquals(nulls, host.getNullCount());
+      for (int i = 0; i < values.length; i++) {
+        if (values[i] == null) {
+          assertTrue(host.isNull(i), "row " + i);
+        } else {
+          assertEquals(values[i], host.getJavaString(i), "row " + i);
+        }
+      }
+    }
+    try (ColumnVector expected = ColumnVector.fromStrings(values)) {
+      assertColumnsAreEqual(expected, cv);
+    }
+  }
+
+  /**
+   * A strings column wrapped from a native cudf::column reads its data length when it is asked
+   * for, not when it is wrapped. Every way of making one must still report the right sizes.
+   */
+  @Test
+  void testStringColumnSizesOnDemand() {
+    String[] a = {"a", null, "", "été", "a longer string value", null};
+    String[] b = {"z", "中文", null, "", "😀"};
+    String[] ab = new String[a.length + b.length];
+    System.arraycopy(a, 0, ab, 0, a.length);
+    System.arraycopy(b, 0, ab, a.length, b.length);
+    try (ColumnVector ca = ColumnVector.fromStrings(a);
+         ColumnVector cb = ColumnVector.fromStrings(b);
+         ColumnVector cat = ColumnVector.concatenate(ca, cb);
+         ColumnVector upper = cat.upper()) {
+      // Built from host buffers
+      assertStringColumnBuffers(ca, a);
+      assertStringColumnBuffers(cb, b);
+      // Wrapped from native columns
+      assertStringColumnBuffers(cat, ab);
+      String[] upperValues = new String[ab.length];
+      for (int i = 0; i < ab.length; i++) {
+        upperValues[i] = ab[i] == null ? null : ab[i].toUpperCase();
+      }
+      assertStringColumnBuffers(upper, upperValues);
+      // Slices are copied into native columns that hold only their own characters
+      int[][] ranges = {{0, 3}, {1, 5}, {5, 11}, {4, 4}, {2, 3}, {7, 9}};
+      for (int[] range : ranges) {
+        ColumnVector[] parts = cat.slice(range[0], range[1]);
+        try {
+          assertEquals(1, parts.length);
+          assertStringColumnBuffers(parts[0], Arrays.copyOfRange(ab, range[0], range[1]));
+        } finally {
+          for (ColumnVector part : parts) {
+            part.close();
+          }
+        }
+        try (ColumnVector sub = cat.subVector(range[0], range[1])) {
+          assertStringColumnBuffers(sub, Arrays.copyOfRange(ab, range[0], range[1]));
+        }
+      }
+      // A concatenation of slices
+      ColumnVector[] parts = cat.slice(1, 4, 6, 10);
+      try (ColumnVector joined = ColumnVector.concatenate(parts)) {
+        String[] expected = new String[7];
+        System.arraycopy(ab, 1, expected, 0, 3);
+        System.arraycopy(ab, 6, expected, 3, 4);
+        assertStringColumnBuffers(joined, expected);
+      } finally {
+        for (ColumnVector part : parts) {
+          part.close();
+        }
+      }
+      // Views of slices are unchanged: their values and the parent's buffers
+      long parentChars = bufferLength(cat.getData());
+      ColumnView[] views = cat.splitAsViews(3, 8);
+      try {
+        for (int i = 0; i < views.length; i++) {
+          int start = i == 0 ? 0 : (i == 1 ? 3 : 8);
+          int end = i == 0 ? 3 : (i == 1 ? 8 : ab.length);
+          try (ColumnVector copy = views[i].copyToColumnVector()) {
+            assertStringColumnBuffers(copy, Arrays.copyOfRange(ab, start, end));
+          }
+        }
+      } finally {
+        for (ColumnView view : views) {
+          view.close();
+        }
+      }
+      assertEquals(parentChars, bufferLength(cat.getData()));
+      assertStringColumnBuffers(cat, ab);
+    }
+  }
+
+  @Test
+  void testEmptyStringColumnSizesOnDemand() {
+    try (ColumnVector empty = ColumnVector.fromStrings();
+         ColumnVector emptyCat = ColumnVector.concatenate(empty, empty);
+         ColumnVector blanks = ColumnVector.fromStrings("", null, "");
+         ColumnVector blanksCat = ColumnVector.concatenate(blanks, blanks)) {
+      assertEquals(0, emptyCat.getRowCount());
+      assertEquals(0, bufferLength(emptyCat.getData()));
+      assertEquals(0, bufferLength(emptyCat.getOffsets()));
+      assertStringColumnBuffers(blanksCat, "", null, "", "", null, "");
+    }
+  }
+
+  @Test
+  void testStringColumnSizesOnDemandAfterContiguousSplit() {
+    String[] values = {"one", null, "three", "", "ééé", "six", null, "eight"};
+    Integer[] ints = {1, 2, null, 4, 5, 6, 7, 8};
+    try (ColumnVector strings = ColumnVector.fromStrings(values);
+         ColumnVector numbers = ColumnVector.fromBoxedInts(ints);
+         Table table = new Table(strings, numbers)) {
+      int[] splits = {2, 5, 5};
+      ContiguousTable[] parts = table.contiguousSplit(splits);
+      try {
+        int start = 0;
+        for (int i = 0; i < parts.length; i++) {
+          int end = i < splits.length ? splits[i] : values.length;
+          ColumnVector part = parts[i].getTable().getColumn(0);
+          assertStringColumnBuffers(part, Arrays.copyOfRange(values, start, end));
+          start = end;
+        }
+      } finally {
+        for (ContiguousTable part : parts) {
+          part.close();
+        }
+      }
+      // Closed without ever reading a size
+      for (ContiguousTable part : table.contiguousSplit(splits)) {
+        part.close();
+      }
+    }
+  }
+
+  @Test
+  void testStringColumnsFromNativeHandlesCloseWithoutReadingSizes() {
+    try (ColumnVector a = ColumnVector.fromStrings("x", null, "yy", "é");
+         ColumnVector b = ColumnVector.fromStrings("zzz", "")) {
+      ColumnVector.concatenate(a, b).close();
+      for (ColumnVector part : a.slice(0, 1, 1, 4)) {
+        part.close();
+      }
+      ColumnVector shared = ColumnVector.concatenate(a, b);
+      shared.incRefCount();
+      shared.close();
+      assertEquals(1, shared.getRefCount());
+      shared.close();
+      assertEquals(0, shared.getRefCount());
+      try (Table table = new Table(a)) {
+        try (Table sorted = table.orderBy(OrderByArg.asc(0))) {
+          assertEquals(4, sorted.getRowCount());
+        }
+      }
+      // Only the null count is read: it is known without a device read
+      try (ColumnVector cat = ColumnVector.concatenate(a, b, a)) {
+        assertEquals(2, cat.getNullCount());
+        assertEquals(10, cat.getRowCount());
+      }
+    }
+  }
 }

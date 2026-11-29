@@ -956,12 +956,14 @@ public final class ColumnVector extends ColumnView {
 
     /**
      * Make a column form an existing cudf::column *.
+     * <p>
+     * The data, validity and offsets buffers are not looked up here. They are views that own
+     * nothing, so there is nothing of them to close, and the length of a strings column's data
+     * is read back from the device, which would synchronize the stream for every strings column
+     * that is wrapped. They are looked up when they are asked for.
      */
     public OffHeapState(long columnHandle) {
       this.columnHandle = columnHandle;
-      this.toClose.add(getData());
-      this.toClose.add(getValid());
-      this.toClose.add(getOffsets());
     }
 
     /**
@@ -992,12 +994,8 @@ public final class ColumnVector extends ColumnView {
     public OffHeapState(long viewHandle, DeviceMemoryBuffer contiguousBuffer) {
       assert viewHandle != 0;
       this.viewHandle = viewHandle;
-      BaseDeviceMemoryBuffer valid = getValid();
-      BaseDeviceMemoryBuffer data = getData();
-      BaseDeviceMemoryBuffer offsets = getOffsets();
-      toClose.add(data);
-      toClose.add(valid);
-      toClose.add(offsets);
+      // The contiguous buffer owns the memory. As for a cudf::column *, the buffer views are not
+      // looked up here, so wrapping a strings column does not read its data length back.
       contiguousBuffer.incRefCount();
       toClose.add(contiguousBuffer);
     }
