@@ -6609,3 +6609,973 @@ TEST_F(SparkTryCastTest, RejectsInvalidFlags)
     extract({int64, cudf::data_type{cudf::type_id::DECIMAL64, -2}}, {true, false})));
   EXPECT_NO_THROW(static_cast<void>(extract({int64, string}, {true, true})));
 }
+
+namespace {
+
+// A row's expected result for a Spark decimal target: its status, and when it is SUCCESS the
+// unscaled value at the target's scale
+struct decimal_cell {
+  uint8_t status;
+  __int128_t value{0};
+};
+
+decimal_cell dec_ok(__int128_t v) { return {static_cast<uint8_t>(op_status::SUCCESS), v}; }
+// Spark's TRY cast gives null: the value needs more digits than the target's precision
+decimal_cell dec_ovf() { return {static_cast<uint8_t>(op_status::OVERFLOW)}; }
+decimal_cell dec_status(op_status status) { return {static_cast<uint8_t>(status)}; }
+
+constexpr auto src_long    = static_cast<uint8_t>(expns::variant_logical_type::LONG_VALUE);
+constexpr auto src_boolean = static_cast<uint8_t>(expns::variant_logical_type::BOOLEAN);
+
+struct decimal_case {
+  std::string label;
+  // Encodings of the same value, each its own row
+  std::vector<std::vector<uint8_t>> encodings;
+  // An integer or a boolean (or a value of that type that is malformed), which is converted only
+  // with the TRY cast flag and is TYPE_MISMATCH without it
+  bool needs_flag;
+  // One cell per target, or a single cell for every target
+  std::vector<decimal_cell> expected;
+  // The stored type a TYPE_MISMATCH row reports
+  uint8_t source{expns::variant_no_source_type};
+};
+
+// The cuDF type of Spark's decimal(precision, scale) (`DecimalUtil.createCudfDecimal`), or
+// DECIMAL128 when `wide`
+cudf::data_type spark_decimal_type(int precision, int scale, bool wide = false)
+{
+  auto const id = wide || precision > 18 ? cudf::type_id::DECIMAL128
+                  : precision > 9        ? cudf::type_id::DECIMAL64
+                                         : cudf::type_id::DECIMAL32;
+  return cudf::data_type{id, -scale};
+}
+
+// The unscaled values of a decimal column
+std::vector<__int128_t> decimal_unscaled(cudf::column_view const& c)
+{
+  std::vector<__int128_t> out;
+  auto const load = [&](auto tag) {
+    using T      = decltype(tag);
+    auto const h = cudf::test::to_host<T>(c).first;
+    out.assign(h.begin(), h.end());
+  };
+  switch (c.type().id()) {
+    case cudf::type_id::DECIMAL32: load(int32_t{}); break;
+    case cudf::type_id::DECIMAL64: load(int64_t{}); break;
+    default: load(__int128_t{});
+  }
+  return out;
+}
+
+std::string i128_text(__int128_t v) { return (v < 0 ? "-" : "") + u128_digits(u128_magnitude(v)); }
+
+/**
+ * @brief Extracts field "a" of rows `{a: value}`, one row per encoding of each case, plus a row
+ * where "a" is missing and a null row, as every target: flagged for the TRY cast, not flagged, and
+ * flagged with a DECIMAL128 output. Checks every row's status, validity, value and source type
+ * against the cases, the status counts, and that the call without statuses gives the same columns.
+ */
+void expect_spark_decimal_cases(std::vector<decimal_case> const& cases,
+                                std::vector<std::pair<int, int>> const& targets)
+{
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  std::vector<bool> valid;
+  std::vector<std::size_t> row_case;
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    for (auto const& e : cases[c].encodings) {
+      val_rows.push_back(enc_object({{0, e}}));
+      valid.push_back(true);
+      row_case.push_back(c);
+    }
+  }
+  auto const missing_row = val_rows.size();
+  val_rows.push_back(enc_object({{2, enc_int8(1)}}));
+  valid.push_back(true);
+  auto const null_row = val_rows.size();
+  val_rows.push_back(enc_object({{0, enc_int8(1)}}));
+  valid.push_back(false);
+  auto const num_rows = static_cast<cudf::size_type>(val_rows.size());
+  auto const col      = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows, valid);
+
+  constexpr int variants = 3;  // flagged, not flagged, flagged into DECIMAL128
+  std::vector<std::string_view> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> flags;
+  std::vector<int32_t> precisions;
+  for (auto const& [p, s] : targets) {
+    for (int v = 0; v < variants; ++v) {
+      paths.push_back("a");
+      types.push_back(spark_decimal_type(p, s, v == 2));
+      flags.push_back(v != 1);
+      precisions.push_back(p);
+    }
+  }
+  expns::extract_variant_fields_options options;
+  options.spark_try_cast           = flags;
+  options.spark_decimal_precisions = precisions;
+  options.return_statuses          = true;
+  options.return_source_types      = true;
+  auto const stream                = cudf::test::get_default_stream();
+  auto const got          = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  options.return_statuses = false;
+  options.return_source_types = false;
+  auto const bare = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+
+  for (std::size_t t = 0; t < targets.size(); ++t) {
+    for (int v = 0; v < variants; ++v) {
+      auto const k = t * variants + static_cast<std::size_t>(v);
+      SCOPED_TRACE("decimal(" + std::to_string(targets[t].first) + ", " +
+                   std::to_string(targets[t].second) + ") as " + cudf::type_to_name(types[k]) +
+                   (flags[k] ? " (try)" : ""));
+      auto const column = got.columns->get_column(static_cast<cudf::size_type>(k)).view();
+      EXPECT_EQ(column.type(), types[k]);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(bare.columns->get_column(static_cast<cudf::size_type>(k)),
+                                     column);
+      EXPECT_EQ(bare.status_counts[k], got.status_counts[k]);
+      auto const statuses = cudf::test::to_host<uint8_t>(*got.statuses[k]).first;
+      auto const sources  = cudf::test::to_host<uint8_t>(*got.source_types[k]).first;
+      auto const values   = decimal_unscaled(column);
+      auto const mask =
+        column.nullable() ? cudf::test::bitmask_to_host(column) : std::vector<cudf::bitmask_type>{};
+      std::array<cudf::size_type, expns::num_variant_operation_statuses> counts{};
+      std::array<cudf::size_type, expns::num_variant_logical_types> source_counts{};
+      for (cudf::size_type row = 0; row < num_rows; ++row) {
+        auto const r      = static_cast<std::size_t>(row);
+        uint8_t status    = 0;
+        __int128_t value  = 0;
+        uint8_t source    = expns::variant_no_source_type;
+        std::string label = "missing path";
+        if (r == missing_row) {
+          status = static_cast<uint8_t>(op_status::MISSING_PATH);
+        } else if (r == null_row) {
+          status = static_cast<uint8_t>(op_status::ROW_NULL);
+          label  = "null row";
+        } else {
+          auto const& c    = cases[row_case[r]];
+          auto const& cell = c.expected.size() == 1 ? c.expected[0] : c.expected[t];
+          label            = c.label;
+          status           = cell.status;
+          value            = cell.value;
+          if (!flags[k] && c.needs_flag) {
+            status = static_cast<uint8_t>(op_status::TYPE_MISMATCH);
+          }
+          if (status == static_cast<uint8_t>(op_status::TYPE_MISMATCH)) { source = c.source; }
+        }
+        SCOPED_TRACE(label + ", row " + std::to_string(row));
+        EXPECT_EQ(int{statuses[r]}, int{status});
+        bool const is_valid = mask.empty() || cudf::bit_is_set(mask.data(), row);
+        EXPECT_EQ(is_valid, status == static_cast<uint8_t>(op_status::SUCCESS));
+        if (is_valid && status == static_cast<uint8_t>(op_status::SUCCESS)) {
+          EXPECT_EQ(i128_text(values[r]), i128_text(value));
+        }
+        EXPECT_EQ(int{sources[r]}, int{source});
+        ++counts[statuses[r]];
+        if (sources[r] != expns::variant_no_source_type) { ++source_counts[sources[r]]; }
+      }
+      EXPECT_EQ(got.status_counts[k], counts);
+      EXPECT_EQ(got.source_type_counts[k], source_counts);
+      EXPECT_EQ(column.null_count(),
+                num_rows - counts[static_cast<std::size_t>(op_status::SUCCESS)]);
+    }
+  }
+}
+
+// The Spark decimal targets of the table below, (precision, scale)
+std::vector<std::pair<int, int>> const spark_decimal_targets{
+  {1, 0},  {1, 1},   {2, 1},  {5, 2},  {9, 0},   {9, 2},   {9, 9},
+  {10, 0}, {10, 5},  {18, 0}, {18, 2}, {18, 18}, {19, 0},  {19, 4},
+  {20, 2}, {28, 10}, {38, 0}, {38, 2}, {38, 10}, {38, 37}, {38, 38}};
+
+}  // namespace
+
+struct SparkDecimalTest : public cudf::test::BaseFixture {};
+
+// Every row of this table was produced by CPU Spark 4.1.1 (spark-4.1.1-bin-hadoop3, local, Java
+// 17): `try_variant_get(v, '$', 'decimal(p,s)')` for each target above, with
+// v = CAST(CAST('<text>' AS DECIMAL(<digits>,<scale of the text>)) AS VARIANT),
+// parse_json('<integer>') or parse_json('true' / 'false')
+// (multifield-native/coerce/n5/spark/spark_expected_n5.py, expected.json, turned into C++ by
+// gen_decimal_table.py). Each value is encoded as Spark stores it (the smallest integer width, the
+// decimal width that holds its digits and scale) and also in the wider decimal widths (or as an
+// INT64), since Spark's result depends only on the value. A null from Spark is OVERFLOW here; an
+// integer or boolean is TYPE_MISMATCH without the TRY cast flag.
+TEST_F(SparkDecimalTest, MatchesSpark411)
+{
+  // clang-format off
+  std::vector<decimal_case> const cases{
+    {"decimal 0", {enc_decimal4(0, 0), enc_decimal8(0LL, 0), enc_decimal16(0, 0)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}},
+    {"decimal 0.0", {enc_decimal4(0, 1), enc_decimal8(0LL, 1), enc_decimal16(0, 1)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}},
+    {"decimal 0.00000", {enc_decimal4(0, 5), enc_decimal8(0LL, 5), enc_decimal16(0, 5)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}},
+    {"decimal -0.0", {enc_decimal4(0, 1), enc_decimal8(0LL, 1), enc_decimal16(0, 1)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}},
+    {"decimal 1", {enc_decimal4(1, 0), enc_decimal8(1LL, 0), enc_decimal16(1, 0)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf()}},
+    {"decimal -1", {enc_decimal4(-1, 0), enc_decimal8(-1LL, 0), enc_decimal16(-1, 0)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-10000000000LL), dec_ok(-1), dec_ok(-100), dec_ok(-10000000000LL), dec_ok((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}))), dec_ovf()}},
+    {"decimal 100", {enc_decimal4(100, 0), enc_decimal8(100LL, 0), enc_decimal16(100, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(10000000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(1000000), dec_ok(10000), dec_ok(1000000000000LL), dec_ok(100), dec_ok(10000), dec_ok(1000000000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 100.00", {enc_decimal4(10000, 2), enc_decimal8(10000LL, 2), enc_decimal16(10000, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(10000000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(1000000), dec_ok(10000), dec_ok(1000000000000LL), dec_ok(100), dec_ok(10000), dec_ok(1000000000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 1.500", {enc_decimal4(1500, 3), enc_decimal8(1500LL, 3), enc_decimal16(1500, 3)}, false,
+     {dec_ok(2), dec_ovf(), dec_ok(15), dec_ok(150), dec_ok(2), dec_ok(150), dec_ovf(), dec_ok(2), dec_ok(150000), dec_ok(2), dec_ok(150), dec_ovf(), dec_ok(2), dec_ok(15000), dec_ok(150), dec_ok(15000000000LL), dec_ok(2), dec_ok(150), dec_ok(15000000000LL), dec_ok(((__int128_t{813151629364128325LL} << 64) | __int128_t{0x816e51f000000000ULL})), dec_ovf()}},
+    {"decimal 123.4500", {enc_decimal4(1234500, 4), enc_decimal8(1234500LL, 4), enc_decimal16(1234500, 4)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(12345), dec_ok(123), dec_ok(12345), dec_ovf(), dec_ok(123), dec_ok(12345000), dec_ok(123), dec_ok(12345), dec_ovf(), dec_ok(123), dec_ok(1234500), dec_ok(12345), dec_ok(1234500000000LL), dec_ok(123), dec_ok(12345), dec_ok(1234500000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 1.5", {enc_decimal4(15, 1), enc_decimal8(15LL, 1), enc_decimal16(15, 1)}, false,
+     {dec_ok(2), dec_ovf(), dec_ok(15), dec_ok(150), dec_ok(2), dec_ok(150), dec_ovf(), dec_ok(2), dec_ok(150000), dec_ok(2), dec_ok(150), dec_ovf(), dec_ok(2), dec_ok(15000), dec_ok(150), dec_ok(15000000000LL), dec_ok(2), dec_ok(150), dec_ok(15000000000LL), dec_ok(((__int128_t{813151629364128325LL} << 64) | __int128_t{0x816e51f000000000ULL})), dec_ovf()}},
+    {"decimal -1.5", {enc_decimal4(-15, 1), enc_decimal8(-15LL, 1), enc_decimal16(-15, 1)}, false,
+     {dec_ok(-2), dec_ovf(), dec_ok(-15), dec_ok(-150), dec_ok(-2), dec_ok(-150), dec_ovf(), dec_ok(-2), dec_ok(-150000), dec_ok(-2), dec_ok(-150), dec_ovf(), dec_ok(-2), dec_ok(-15000), dec_ok(-150), dec_ok(-15000000000LL), dec_ok(-2), dec_ok(-150), dec_ok(-15000000000LL), dec_ok((-((__int128_t{813151629364128325LL} << 64) | __int128_t{0x816e51f000000000ULL}))), dec_ovf()}},
+    {"decimal 2.5", {enc_decimal4(25, 1), enc_decimal8(25LL, 1), enc_decimal16(25, 1)}, false,
+     {dec_ok(3), dec_ovf(), dec_ok(25), dec_ok(250), dec_ok(3), dec_ok(250), dec_ovf(), dec_ok(3), dec_ok(250000), dec_ok(3), dec_ok(250), dec_ovf(), dec_ok(3), dec_ok(25000), dec_ok(250), dec_ok(25000000000LL), dec_ok(3), dec_ok(250), dec_ok(25000000000LL), dec_ok(((__int128_t{1355252715606880542LL} << 64) | __int128_t{0x8262889000000000ULL})), dec_ovf()}},
+    {"decimal -2.5", {enc_decimal4(-25, 1), enc_decimal8(-25LL, 1), enc_decimal16(-25, 1)}, false,
+     {dec_ok(-3), dec_ovf(), dec_ok(-25), dec_ok(-250), dec_ok(-3), dec_ok(-250), dec_ovf(), dec_ok(-3), dec_ok(-250000), dec_ok(-3), dec_ok(-250), dec_ovf(), dec_ok(-3), dec_ok(-25000), dec_ok(-250), dec_ok(-25000000000LL), dec_ok(-3), dec_ok(-250), dec_ok(-25000000000LL), dec_ok((-((__int128_t{1355252715606880542LL} << 64) | __int128_t{0x8262889000000000ULL}))), dec_ovf()}},
+    {"decimal 0.5", {enc_decimal4(5, 1), enc_decimal8(5LL, 1), enc_decimal16(5, 1)}, false,
+     {dec_ok(1), dec_ok(5), dec_ok(5), dec_ok(50), dec_ok(1), dec_ok(50), dec_ok(500000000), dec_ok(1), dec_ok(50000), dec_ok(1), dec_ok(50), dec_ok(500000000000000000LL), dec_ok(1), dec_ok(5000), dec_ok(50), dec_ok(5000000000LL), dec_ok(1), dec_ok(50), dec_ok(5000000000LL), dec_ok(((__int128_t{271050543121376108LL} << 64) | __int128_t{0x807a1b5000000000ULL})), dec_ok(((__int128_t{2710505431213761085LL} << 64) | __int128_t{0x4c5112000000000ULL}))}},
+    {"decimal -0.5", {enc_decimal4(-5, 1), enc_decimal8(-5LL, 1), enc_decimal16(-5, 1)}, false,
+     {dec_ok(-1), dec_ok(-5), dec_ok(-5), dec_ok(-50), dec_ok(-1), dec_ok(-50), dec_ok(-500000000), dec_ok(-1), dec_ok(-50000), dec_ok(-1), dec_ok(-50), dec_ok(-500000000000000000LL), dec_ok(-1), dec_ok(-5000), dec_ok(-50), dec_ok(-5000000000LL), dec_ok(-1), dec_ok(-50), dec_ok(-5000000000LL), dec_ok((-((__int128_t{271050543121376108LL} << 64) | __int128_t{0x807a1b5000000000ULL}))), dec_ok((-((__int128_t{2710505431213761085LL} << 64) | __int128_t{0x4c5112000000000ULL})))}},
+    {"decimal 0.05", {enc_decimal4(5, 2), enc_decimal8(5LL, 2), enc_decimal16(5, 2)}, false,
+     {dec_ok(0), dec_ok(1), dec_ok(1), dec_ok(5), dec_ok(0), dec_ok(5), dec_ok(50000000), dec_ok(0), dec_ok(5000), dec_ok(0), dec_ok(5), dec_ok(50000000000000000LL), dec_ok(0), dec_ok(500), dec_ok(5), dec_ok(500000000), dec_ok(0), dec_ok(5), dec_ok(500000000), dec_ok(((__int128_t{27105054312137610LL} << 64) | __int128_t{0xd9a5cf8800000000ULL})), dec_ok(((__int128_t{271050543121376108LL} << 64) | __int128_t{0x807a1b5000000000ULL}))}},
+    {"decimal -0.05", {enc_decimal4(-5, 2), enc_decimal8(-5LL, 2), enc_decimal16(-5, 2)}, false,
+     {dec_ok(0), dec_ok(-1), dec_ok(-1), dec_ok(-5), dec_ok(0), dec_ok(-5), dec_ok(-50000000), dec_ok(0), dec_ok(-5000), dec_ok(0), dec_ok(-5), dec_ok(-50000000000000000LL), dec_ok(0), dec_ok(-500), dec_ok(-5), dec_ok(-500000000), dec_ok(0), dec_ok(-5), dec_ok(-500000000), dec_ok((-((__int128_t{27105054312137610LL} << 64) | __int128_t{0xd9a5cf8800000000ULL}))), dec_ok((-((__int128_t{271050543121376108LL} << 64) | __int128_t{0x807a1b5000000000ULL})))}},
+    {"decimal 0.15", {enc_decimal4(15, 2), enc_decimal8(15LL, 2), enc_decimal16(15, 2)}, false,
+     {dec_ok(0), dec_ok(2), dec_ok(2), dec_ok(15), dec_ok(0), dec_ok(15), dec_ok(150000000), dec_ok(0), dec_ok(15000), dec_ok(0), dec_ok(15), dec_ok(150000000000000000LL), dec_ok(0), dec_ok(1500), dec_ok(15), dec_ok(1500000000), dec_ok(0), dec_ok(15), dec_ok(1500000000), dec_ok(((__int128_t{81315162936412832LL} << 64) | __int128_t{0x8cf16e9800000000ULL})), dec_ok(((__int128_t{813151629364128325LL} << 64) | __int128_t{0x816e51f000000000ULL}))}},
+    {"decimal -0.15", {enc_decimal4(-15, 2), enc_decimal8(-15LL, 2), enc_decimal16(-15, 2)}, false,
+     {dec_ok(0), dec_ok(-2), dec_ok(-2), dec_ok(-15), dec_ok(0), dec_ok(-15), dec_ok(-150000000), dec_ok(0), dec_ok(-15000), dec_ok(0), dec_ok(-15), dec_ok(-150000000000000000LL), dec_ok(0), dec_ok(-1500), dec_ok(-15), dec_ok(-1500000000), dec_ok(0), dec_ok(-15), dec_ok(-1500000000), dec_ok((-((__int128_t{81315162936412832LL} << 64) | __int128_t{0x8cf16e9800000000ULL}))), dec_ok((-((__int128_t{813151629364128325LL} << 64) | __int128_t{0x816e51f000000000ULL})))}},
+    {"decimal 0.25", {enc_decimal4(25, 2), enc_decimal8(25LL, 2), enc_decimal16(25, 2)}, false,
+     {dec_ok(0), dec_ok(3), dec_ok(3), dec_ok(25), dec_ok(0), dec_ok(25), dec_ok(250000000), dec_ok(0), dec_ok(25000), dec_ok(0), dec_ok(25), dec_ok(250000000000000000LL), dec_ok(0), dec_ok(2500), dec_ok(25), dec_ok(2500000000LL), dec_ok(0), dec_ok(25), dec_ok(2500000000LL), dec_ok(((__int128_t{135525271560688054LL} << 64) | __int128_t{0x403d0da800000000ULL})), dec_ok(((__int128_t{1355252715606880542LL} << 64) | __int128_t{0x8262889000000000ULL}))}},
+    {"decimal -0.25", {enc_decimal4(-25, 2), enc_decimal8(-25LL, 2), enc_decimal16(-25, 2)}, false,
+     {dec_ok(0), dec_ok(-3), dec_ok(-3), dec_ok(-25), dec_ok(0), dec_ok(-25), dec_ok(-250000000), dec_ok(0), dec_ok(-25000), dec_ok(0), dec_ok(-25), dec_ok(-250000000000000000LL), dec_ok(0), dec_ok(-2500), dec_ok(-25), dec_ok(-2500000000LL), dec_ok(0), dec_ok(-25), dec_ok(-2500000000LL), dec_ok((-((__int128_t{135525271560688054LL} << 64) | __int128_t{0x403d0da800000000ULL}))), dec_ok((-((__int128_t{1355252715606880542LL} << 64) | __int128_t{0x8262889000000000ULL})))}},
+    {"decimal 0.45", {enc_decimal4(45, 2), enc_decimal8(45LL, 2), enc_decimal16(45, 2)}, false,
+     {dec_ok(0), dec_ok(5), dec_ok(5), dec_ok(45), dec_ok(0), dec_ok(45), dec_ok(450000000), dec_ok(0), dec_ok(45000), dec_ok(0), dec_ok(45), dec_ok(450000000000000000LL), dec_ok(0), dec_ok(4500), dec_ok(45), dec_ok(4500000000LL), dec_ok(0), dec_ok(45), dec_ok(4500000000LL), dec_ok(((__int128_t{243945488809238497LL} << 64) | __int128_t{0xa6d44bc800000000ULL})), dec_ok(((__int128_t{2439454888092384976LL} << 64) | __int128_t{0x844af5d000000000ULL}))}},
+    {"decimal 0.449", {enc_decimal4(449, 3), enc_decimal8(449LL, 3), enc_decimal16(449, 3)}, false,
+     {dec_ok(0), dec_ok(4), dec_ok(4), dec_ok(45), dec_ok(0), dec_ok(45), dec_ok(449000000), dec_ok(0), dec_ok(44900), dec_ok(0), dec_ok(45), dec_ok(449000000000000000LL), dec_ok(0), dec_ok(4490), dec_ok(45), dec_ok(4490000000LL), dec_ok(0), dec_ok(45), dec_ok(4490000000LL), dec_ok(((__int128_t{243403387722995745LL} << 64) | __int128_t{0x6f46bd6400000000ULL})), dec_ok(((__int128_t{2434033877229957454LL} << 64) | __int128_t{0x58c365e800000000ULL}))}},
+    {"decimal -0.449", {enc_decimal4(-449, 3), enc_decimal8(-449LL, 3), enc_decimal16(-449, 3)}, false,
+     {dec_ok(0), dec_ok(-4), dec_ok(-4), dec_ok(-45), dec_ok(0), dec_ok(-45), dec_ok(-449000000), dec_ok(0), dec_ok(-44900), dec_ok(0), dec_ok(-45), dec_ok(-449000000000000000LL), dec_ok(0), dec_ok(-4490), dec_ok(-45), dec_ok(-4490000000LL), dec_ok(0), dec_ok(-45), dec_ok(-4490000000LL), dec_ok((-((__int128_t{243403387722995745LL} << 64) | __int128_t{0x6f46bd6400000000ULL}))), dec_ok((-((__int128_t{2434033877229957454LL} << 64) | __int128_t{0x58c365e800000000ULL})))}},
+    {"decimal 0.55", {enc_decimal4(55, 2), enc_decimal8(55LL, 2), enc_decimal16(55, 2)}, false,
+     {dec_ok(1), dec_ok(6), dec_ok(6), dec_ok(55), dec_ok(1), dec_ok(55), dec_ok(550000000), dec_ok(1), dec_ok(55000), dec_ok(1), dec_ok(55), dec_ok(550000000000000000LL), dec_ok(1), dec_ok(5500), dec_ok(55), dec_ok(5500000000LL), dec_ok(1), dec_ok(55), dec_ok(5500000000LL), dec_ok(((__int128_t{298155597433513719LL} << 64) | __int128_t{0x5a1fead800000000ULL})), dec_ok(((__int128_t{2981555974335137193LL} << 64) | __int128_t{0x853f2c7000000000ULL}))}},
+    {"decimal 1.05", {enc_decimal4(105, 2), enc_decimal8(105LL, 2), enc_decimal16(105, 2)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(11), dec_ok(105), dec_ok(1), dec_ok(105), dec_ovf(), dec_ok(1), dec_ok(105000), dec_ok(1), dec_ok(105), dec_ovf(), dec_ok(1), dec_ok(10500), dec_ok(105), dec_ok(10500000000LL), dec_ok(1), dec_ok(105), dec_ok(10500000000LL), dec_ok(((__int128_t{569206140554889827LL} << 64) | __int128_t{0xda9a062800000000ULL})), dec_ovf()}},
+    {"decimal -1.05", {enc_decimal4(-105, 2), enc_decimal8(-105LL, 2), enc_decimal16(-105, 2)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-11), dec_ok(-105), dec_ok(-1), dec_ok(-105), dec_ovf(), dec_ok(-1), dec_ok(-105000), dec_ok(-1), dec_ok(-105), dec_ovf(), dec_ok(-1), dec_ok(-10500), dec_ok(-105), dec_ok(-10500000000LL), dec_ok(-1), dec_ok(-105), dec_ok(-10500000000LL), dec_ok((-((__int128_t{569206140554889827LL} << 64) | __int128_t{0xda9a062800000000ULL}))), dec_ovf()}},
+    {"decimal 12.345", {enc_decimal4(12345, 3), enc_decimal8(12345LL, 3), enc_decimal16(12345, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1235), dec_ok(12), dec_ok(1235), dec_ovf(), dec_ok(12), dec_ok(1234500), dec_ok(12), dec_ok(1235), dec_ovf(), dec_ok(12), dec_ok(123450), dec_ok(1235), dec_ok(123450000000LL), dec_ok(12), dec_ok(1235), dec_ok(123450000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal -12.345", {enc_decimal4(-12345, 3), enc_decimal8(-12345LL, 3), enc_decimal16(-12345, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1235), dec_ok(-12), dec_ok(-1235), dec_ovf(), dec_ok(-12), dec_ok(-1234500), dec_ok(-12), dec_ok(-1235), dec_ovf(), dec_ok(-12), dec_ok(-123450), dec_ok(-1235), dec_ok(-123450000000LL), dec_ok(-12), dec_ok(-1235), dec_ok(-123450000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 12.355", {enc_decimal4(12355, 3), enc_decimal8(12355LL, 3), enc_decimal16(12355, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1236), dec_ok(12), dec_ok(1236), dec_ovf(), dec_ok(12), dec_ok(1235500), dec_ok(12), dec_ok(1236), dec_ovf(), dec_ok(12), dec_ok(123550), dec_ok(1236), dec_ok(123550000000LL), dec_ok(12), dec_ok(1236), dec_ok(123550000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal -12.355", {enc_decimal4(-12355, 3), enc_decimal8(-12355LL, 3), enc_decimal16(-12355, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1236), dec_ok(-12), dec_ok(-1236), dec_ovf(), dec_ok(-12), dec_ok(-1235500), dec_ok(-12), dec_ok(-1236), dec_ovf(), dec_ok(-12), dec_ok(-123550), dec_ok(-1236), dec_ok(-123550000000LL), dec_ok(-12), dec_ok(-1236), dec_ok(-123550000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 0.005", {enc_decimal4(5, 3), enc_decimal8(5LL, 3), enc_decimal16(5, 3)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(1), dec_ok(0), dec_ok(1), dec_ok(5000000), dec_ok(0), dec_ok(500), dec_ok(0), dec_ok(1), dec_ok(5000000000000000LL), dec_ok(0), dec_ok(50), dec_ok(1), dec_ok(50000000), dec_ok(0), dec_ok(1), dec_ok(50000000), dec_ok(((__int128_t{2710505431213761LL} << 64) | __int128_t{0x15c3c7f400000000ULL})), dec_ok(((__int128_t{27105054312137610LL} << 64) | __int128_t{0xd9a5cf8800000000ULL}))}},
+    {"decimal -0.005", {enc_decimal4(-5, 3), enc_decimal8(-5LL, 3), enc_decimal16(-5, 3)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-1), dec_ok(0), dec_ok(-1), dec_ok(-5000000), dec_ok(0), dec_ok(-500), dec_ok(0), dec_ok(-1), dec_ok(-5000000000000000LL), dec_ok(0), dec_ok(-50), dec_ok(-1), dec_ok(-50000000), dec_ok(0), dec_ok(-1), dec_ok(-50000000), dec_ok((-((__int128_t{2710505431213761LL} << 64) | __int128_t{0x15c3c7f400000000ULL}))), dec_ok((-((__int128_t{27105054312137610LL} << 64) | __int128_t{0xd9a5cf8800000000ULL})))}},
+    {"decimal 0.0049999", {enc_decimal4(49999, 7), enc_decimal8(49999LL, 7), enc_decimal16(49999, 7)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(4999900), dec_ok(0), dec_ok(500), dec_ok(0), dec_ok(0), dec_ok(4999900000000000LL), dec_ok(0), dec_ok(50), dec_ok(0), dec_ok(49999000), dec_ok(0), dec_ok(0), dec_ok(49999000), dec_ok(((__int128_t{2710451221105136LL} << 64) | __int128_t{0xcf4eda09c0000000ULL})), dec_ok(((__int128_t{27104512211051368LL} << 64) | __int128_t{0x1914846180000000ULL}))}},
+    {"decimal -0.0049999", {enc_decimal4(-49999, 7), enc_decimal8(-49999LL, 7), enc_decimal16(-49999, 7)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-4999900), dec_ok(0), dec_ok(-500), dec_ok(0), dec_ok(0), dec_ok(-4999900000000000LL), dec_ok(0), dec_ok(-50), dec_ok(0), dec_ok(-49999000), dec_ok(0), dec_ok(0), dec_ok(-49999000), dec_ok((-((__int128_t{2710451221105136LL} << 64) | __int128_t{0xcf4eda09c0000000ULL}))), dec_ok((-((__int128_t{27104512211051368LL} << 64) | __int128_t{0x1914846180000000ULL})))}},
+    {"decimal 9.995", {enc_decimal4(9995, 3), enc_decimal8(9995LL, 3), enc_decimal16(9995, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(999500), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(99950), dec_ok(1000), dec_ok(99950000000LL), dec_ok(10), dec_ok(1000), dec_ok(99950000000LL), dec_ok(((__int128_t{5418300356996308408LL} << 64) | __int128_t{0xf3c65a4c00000000ULL})), dec_ovf()}},
+    {"decimal -9.995", {enc_decimal4(-9995, 3), enc_decimal8(-9995LL, 3), enc_decimal16(-9995, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-999500), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-99950), dec_ok(-1000), dec_ok(-99950000000LL), dec_ok(-10), dec_ok(-1000), dec_ok(-99950000000LL), dec_ok((-((__int128_t{5418300356996308408LL} << 64) | __int128_t{0xf3c65a4c00000000ULL}))), dec_ovf()}},
+    {"decimal 9.9949", {enc_decimal4(99949, 4), enc_decimal8(99949LL, 4), enc_decimal16(99949, 4)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999), dec_ok(10), dec_ok(999), dec_ovf(), dec_ok(10), dec_ok(999490), dec_ok(10), dec_ok(999), dec_ovf(), dec_ok(10), dec_ok(99949), dec_ok(999), dec_ok(99949000000LL), dec_ok(10), dec_ok(999), dec_ok(99949000000LL), dec_ok(((__int128_t{5418246146887684133LL} << 64) | __int128_t{0xbb04ff4200000000ULL})), dec_ovf()}},
+    {"decimal 0.000005", {enc_decimal4(5, 6), enc_decimal8(5LL, 6), enc_decimal16(5, 6)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5000), dec_ok(0), dec_ok(1), dec_ok(0), dec_ok(0), dec_ok(5000000000000LL), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(50000), dec_ok(0), dec_ok(0), dec_ok(50000), dec_ok(((__int128_t{2710505431213LL} << 64) | __int128_t{0xc2d677c080000000ULL})), dec_ok(((__int128_t{27105054312137LL} << 64) | __int128_t{0x9c60ad8500000000ULL}))}},
+    {"decimal 0.0000049", {enc_decimal4(49, 7), enc_decimal8(49LL, 7), enc_decimal16(49, 7)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(4900), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(4900000000000LL), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(49000), dec_ok(0), dec_ok(0), dec_ok(49000), dec_ok(((__int128_t{2656295322589LL} << 64) | __int128_t{0x7c6189d640000000ULL})), dec_ok(((__int128_t{26562953225894LL} << 64) | __int128_t{0xdbcf625e80000000ULL}))}},
+    {"decimal -0.000005", {enc_decimal4(-5, 6), enc_decimal8(-5LL, 6), enc_decimal16(-5, 6)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-5000), dec_ok(0), dec_ok(-1), dec_ok(0), dec_ok(0), dec_ok(-5000000000000LL), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-50000), dec_ok(0), dec_ok(0), dec_ok(-50000), dec_ok((-((__int128_t{2710505431213LL} << 64) | __int128_t{0xc2d677c080000000ULL}))), dec_ok((-((__int128_t{27105054312137LL} << 64) | __int128_t{0x9c60ad8500000000ULL})))}},
+    {"decimal 0.4999999999", {enc_decimal8(4999999999LL, 10), enc_decimal16(4999999999LL, 10)}, false,
+     {dec_ok(0), dec_ok(5), dec_ok(5), dec_ok(50), dec_ok(0), dec_ok(50), dec_ok(500000000), dec_ok(0), dec_ok(50000), dec_ok(0), dec_ok(50), dec_ok(499999999900000000LL), dec_ok(0), dec_ok(5000), dec_ok(50), dec_ok(4999999999LL), dec_ok(0), dec_ok(50), dec_ok(4999999999LL), dec_ok(((__int128_t{271050543067165999LL} << 64) | __int128_t{0xe0a99b1318000000ULL})), dec_ok(((__int128_t{2710505430671659998LL} << 64) | __int128_t{0xc6a00ebef0000000ULL}))}},
+    {"decimal 0.50000000001", {enc_decimal8(50000000001LL, 11), enc_decimal16(50000000001LL, 11)}, false,
+     {dec_ok(1), dec_ok(5), dec_ok(5), dec_ok(50), dec_ok(1), dec_ok(50), dec_ok(500000000), dec_ok(1), dec_ok(50000), dec_ok(1), dec_ok(50), dec_ok(500000000010000000LL), dec_ok(1), dec_ok(5000), dec_ok(50), dec_ok(5000000000LL), dec_ok(1), dec_ok(50), dec_ok(5000000000LL), dec_ok(((__int128_t{271050543126797119LL} << 64) | __int128_t{0x5d422822e4000000ULL})), dec_ok(((__int128_t{2710505431267971193LL} << 64) | __int128_t{0xa495915ce8000000ULL}))}},
+    {"decimal -0.50000000001", {enc_decimal8(-50000000001LL, 11), enc_decimal16(-50000000001LL, 11)}, false,
+     {dec_ok(-1), dec_ok(-5), dec_ok(-5), dec_ok(-50), dec_ok(-1), dec_ok(-50), dec_ok(-500000000), dec_ok(-1), dec_ok(-50000), dec_ok(-1), dec_ok(-50), dec_ok(-500000000010000000LL), dec_ok(-1), dec_ok(-5000), dec_ok(-50), dec_ok(-5000000000LL), dec_ok(-1), dec_ok(-50), dec_ok(-5000000000LL), dec_ok((-((__int128_t{271050543126797119LL} << 64) | __int128_t{0x5d422822e4000000ULL}))), dec_ok((-((__int128_t{2710505431267971193LL} << 64) | __int128_t{0xa495915ce8000000ULL})))}},
+    {"decimal 999.995", {enc_decimal4(999995, 3), enc_decimal8(999995LL, 3), enc_decimal16(999995, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000), dec_ok(100000), dec_ovf(), dec_ok(1000), dec_ok(99999500), dec_ok(1000), dec_ok(100000), dec_ovf(), dec_ok(1000), dec_ok(9999950), dec_ok(100000), dec_ok(9999950000000LL), dec_ok(1000), dec_ok(100000), dec_ok(9999950000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal -999.995", {enc_decimal4(-999995, 3), enc_decimal8(-999995LL, 3), enc_decimal16(-999995, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000), dec_ok(-100000), dec_ovf(), dec_ok(-1000), dec_ok(-99999500), dec_ok(-1000), dec_ok(-100000), dec_ovf(), dec_ok(-1000), dec_ok(-9999950), dec_ok(-100000), dec_ok(-9999950000000LL), dec_ok(-1000), dec_ok(-100000), dec_ok(-9999950000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 999.994", {enc_decimal4(999994, 3), enc_decimal8(999994LL, 3), enc_decimal16(999994, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(99999), dec_ok(1000), dec_ok(99999), dec_ovf(), dec_ok(1000), dec_ok(99999400), dec_ok(1000), dec_ok(99999), dec_ovf(), dec_ok(1000), dec_ok(9999940), dec_ok(99999), dec_ok(9999940000000LL), dec_ok(1000), dec_ok(99999), dec_ok(9999940000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999.99", {enc_decimal4(999999999, 2), enc_decimal8(999999999LL, 2), enc_decimal16(999999999, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ok(999999999), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ok(10000000), dec_ok(999999999), dec_ovf(), dec_ok(10000000), dec_ok(99999999900LL), dec_ok(999999999), dec_ok(99999999900000000LL), dec_ok(10000000), dec_ok(999999999), dec_ok(99999999900000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal -9999999.99", {enc_decimal4(-999999999, 2), enc_decimal8(-999999999LL, 2), enc_decimal16(-999999999, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-10000000), dec_ok(-999999999), dec_ovf(), dec_ok(-10000000), dec_ovf(), dec_ok(-10000000), dec_ok(-999999999), dec_ovf(), dec_ok(-10000000), dec_ok(-99999999900LL), dec_ok(-999999999), dec_ok(-99999999900000000LL), dec_ok(-10000000), dec_ok(-999999999), dec_ok(-99999999900000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999.995", {enc_decimal8(9999999995LL, 3), enc_decimal16(9999999995LL, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ok(10000000), dec_ok(1000000000), dec_ovf(), dec_ok(10000000), dec_ok(99999999950LL), dec_ok(1000000000), dec_ok(99999999950000000LL), dec_ok(10000000), dec_ok(1000000000), dec_ok(99999999950000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal -9999999.995", {enc_decimal8(-9999999995LL, 3), enc_decimal16(-9999999995LL, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-10000000), dec_ovf(), dec_ovf(), dec_ok(-10000000), dec_ovf(), dec_ok(-10000000), dec_ok(-1000000000), dec_ovf(), dec_ok(-10000000), dec_ok(-99999999950LL), dec_ok(-1000000000), dec_ok(-99999999950000000LL), dec_ok(-10000000), dec_ok(-1000000000), dec_ok(-99999999950000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999.994", {enc_decimal8(9999999994LL, 3), enc_decimal16(9999999994LL, 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ok(999999999), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ok(10000000), dec_ok(999999999), dec_ovf(), dec_ok(10000000), dec_ok(99999999940LL), dec_ok(999999999), dec_ok(99999999940000000LL), dec_ok(10000000), dec_ok(999999999), dec_ok(99999999940000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 10000000.00", {enc_decimal8(1000000000LL, 2), enc_decimal16(1000000000, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ovf(), dec_ok(10000000), dec_ovf(), dec_ok(10000000), dec_ok(1000000000), dec_ovf(), dec_ok(10000000), dec_ok(100000000000LL), dec_ok(1000000000), dec_ok(100000000000000000LL), dec_ok(10000000), dec_ok(1000000000), dec_ok(100000000000000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 999999999.5", {enc_decimal8(9999999995LL, 1), enc_decimal16(9999999995LL, 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000), dec_ovf(), dec_ok(1000000000), dec_ok(99999999950LL), dec_ovf(), dec_ok(1000000000), dec_ok(9999999995000LL), dec_ok(99999999950LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac723035fe20e00ULL})), dec_ok(1000000000), dec_ok(99999999950LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac723035fe20e00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -999999999.5", {enc_decimal8(-9999999995LL, 1), enc_decimal16(-9999999995LL, 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000), dec_ovf(), dec_ok(-1000000000), dec_ok(-99999999950LL), dec_ovf(), dec_ok(-1000000000), dec_ok(-9999999995000LL), dec_ok(-99999999950LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac723035fe20e00ULL}))), dec_ok(-1000000000), dec_ok(-99999999950LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac723035fe20e00ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 999999999.4", {enc_decimal8(9999999994LL, 1), enc_decimal16(9999999994LL, 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ok(999999999), dec_ok(99999999940LL), dec_ovf(), dec_ok(999999999), dec_ok(9999999994000LL), dec_ok(99999999940LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230324474400ULL})), dec_ok(999999999), dec_ok(99999999940LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230324474400ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -999999999.4", {enc_decimal8(-9999999994LL, 1), enc_decimal16(-9999999994LL, 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-999999999), dec_ovf(), dec_ovf(), dec_ok(-999999999), dec_ovf(), dec_ok(-999999999), dec_ok(-99999999940LL), dec_ovf(), dec_ok(-999999999), dec_ok(-9999999994000LL), dec_ok(-99999999940LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230324474400ULL}))), dec_ok(-999999999), dec_ok(-99999999940LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230324474400ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 99999999.95", {enc_decimal8(9999999995LL, 2), enc_decimal16(9999999995LL, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(100000000), dec_ovf(), dec_ovf(), dec_ok(100000000), dec_ovf(), dec_ok(100000000), dec_ok(9999999995LL), dec_ovf(), dec_ok(100000000), dec_ok(999999999500LL), dec_ok(9999999995LL), dec_ok(999999999500000000LL), dec_ok(100000000), dec_ok(9999999995LL), dec_ok(999999999500000000LL), dec_ovf(), dec_ovf()}},
+    {"decimal 0.9999999995", {enc_decimal8(9999999995LL, 10), enc_decimal16(9999999995LL, 10)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ok(999999999500000000LL), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(9999999995LL), dec_ok(1), dec_ok(100), dec_ok(9999999995LL), dec_ok(((__int128_t{542101085971701673LL} << 64) | __int128_t{0xe1e1b56f78000000ULL})), dec_ok(((__int128_t{5421010859717016738LL} << 64) | __int128_t{0xd2d1165ab0000000ULL}))}},
+    {"decimal 0.9999999994", {enc_decimal8(9999999994LL, 10), enc_decimal16(9999999994LL, 10)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ok(999999999), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ok(999999999400000000LL), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(9999999994LL), dec_ok(1), dec_ok(100), dec_ok(9999999994LL), dec_ok(((__int128_t{542101085917491565LL} << 64) | __int128_t{0x4211353290000000ULL})), dec_ok(((__int128_t{5421010859174915652LL} << 64) | __int128_t{0x94ac13f9a0000000ULL}))}},
+    {"decimal -0.9999999995", {enc_decimal8(-9999999995LL, 10), enc_decimal16(-9999999995LL, 10)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ok(-999999999500000000LL), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-9999999995LL), dec_ok(-1), dec_ok(-100), dec_ok(-9999999995LL), dec_ok((-((__int128_t{542101085971701673LL} << 64) | __int128_t{0xe1e1b56f78000000ULL}))), dec_ok((-((__int128_t{5421010859717016738LL} << 64) | __int128_t{0xd2d1165ab0000000ULL})))}},
+    {"decimal 999999999", {enc_decimal4(999999999, 0), enc_decimal8(999999999LL, 0), enc_decimal16(999999999, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ok(999999999), dec_ok(99999999900LL), dec_ovf(), dec_ok(999999999), dec_ok(9999999990000LL), dec_ok(99999999900LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL})), dec_ok(999999999), dec_ok(99999999900LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -999999999", {enc_decimal4(-999999999, 0), enc_decimal8(-999999999LL, 0), enc_decimal16(-999999999, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-999999999), dec_ovf(), dec_ovf(), dec_ok(-999999999), dec_ovf(), dec_ok(-999999999), dec_ok(-99999999900LL), dec_ovf(), dec_ok(-999999999), dec_ok(-9999999990000LL), dec_ok(-99999999900LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL}))), dec_ok(-999999999), dec_ok(-99999999900LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 0.999999999", {enc_decimal4(999999999, 9), enc_decimal8(999999999LL, 9), enc_decimal16(999999999, 9)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ok(999999999), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ok(999999999000000000LL), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(9999999990LL), dec_ok(1), dec_ok(100), dec_ok(9999999990LL), dec_ok(((__int128_t{542101085700651130LL} << 64) | __int128_t{0xc2cf343ef0000000ULL})), dec_ok(((__int128_t{5421010857006511307LL} << 64) | __int128_t{0x9c180a7560000000ULL}))}},
+    {"decimal -0.999999999", {enc_decimal4(-999999999, 9), enc_decimal8(-999999999LL, 9), enc_decimal16(-999999999, 9)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ok(-999999999), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ok(-999999999000000000LL), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-9999999990LL), dec_ok(-1), dec_ok(-100), dec_ok(-9999999990LL), dec_ok((-((__int128_t{542101085700651130LL} << 64) | __int128_t{0xc2cf343ef0000000ULL}))), dec_ok((-((__int128_t{5421010857006511307LL} << 64) | __int128_t{0x9c180a7560000000ULL})))}},
+    {"decimal 9.99999999", {enc_decimal4(999999999, 8), enc_decimal8(999999999LL, 8), enc_decimal16(999999999, 8)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(1000000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(100000), dec_ok(1000), dec_ok(99999999900LL), dec_ok(10), dec_ok(1000), dec_ok(99999999900LL), dec_ok(((__int128_t{5421010857006511307LL} << 64) | __int128_t{0x9c180a7560000000ULL})), dec_ovf()}},
+    {"decimal 1000000000", {enc_decimal8(1000000000LL, 0), enc_decimal16(1000000000, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000), dec_ovf(), dec_ok(1000000000), dec_ok(100000000000LL), dec_ovf(), dec_ok(1000000000), dec_ok(10000000000000LL), dec_ok(100000000000LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL})), dec_ok(1000000000), dec_ok(100000000000LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -1000000000", {enc_decimal8(-1000000000LL, 0), enc_decimal16(-1000000000, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000), dec_ovf(), dec_ok(-1000000000), dec_ok(-100000000000LL), dec_ovf(), dec_ok(-1000000000), dec_ok(-10000000000000LL), dec_ok(-100000000000LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL}))), dec_ok(-1000000000), dec_ok(-100000000000LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 999999999999999999", {enc_decimal8(999999999999999999LL, 0), enc_decimal16(999999999999999999LL, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL})), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -999999999999999999", {enc_decimal8(-999999999999999999LL, 0), enc_decimal16(-999999999999999999LL, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-999999999999999999LL), dec_ovf(), dec_ovf(), dec_ok(-999999999999999999LL), dec_ovf(), dec_ok((-((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL}))), dec_ok((-((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL}))), dec_ok(-999999999999999999LL), dec_ok((-((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL}))), dec_ok((-((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 0.999999999999999999", {enc_decimal8(999999999999999999LL, 18), enc_decimal16(999999999999999999LL, 18)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ok(999999999999999999LL), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752216LL} << 64) | __int128_t{0x762d139b76180000ULL})), dec_ok(((__int128_t{5421010862427522164LL} << 64) | __int128_t{0x9dc2c4129cf00000ULL}))}},
+    {"decimal -0.999999999999999999", {enc_decimal8(-999999999999999999LL, 18), enc_decimal16(-999999999999999999LL, 18)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ok(-999999999999999999LL), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-10000000000LL), dec_ok(-1), dec_ok(-100), dec_ok(-10000000000LL), dec_ok((-((__int128_t{542101086242752216LL} << 64) | __int128_t{0x762d139b76180000ULL}))), dec_ok((-((__int128_t{5421010862427522164LL} << 64) | __int128_t{0x9dc2c4129cf00000ULL})))}},
+    {"decimal 9999999999999999.99", {enc_decimal8(999999999999999999LL, 2), enc_decimal16(999999999999999999LL, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000000000000LL), dec_ok(999999999999999999LL), dec_ovf(), dec_ok(10000000000000000LL), dec_ovf(), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2de0a1f00ULL})), dec_ok(10000000000000000LL), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2de0a1f00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -9999999999999999.99", {enc_decimal8(-999999999999999999LL, 2), enc_decimal16(-999999999999999999LL, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-10000000000000000LL), dec_ok(-999999999999999999LL), dec_ovf(), dec_ok(-10000000000000000LL), dec_ovf(), dec_ok(-999999999999999999LL), dec_ok((-((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2de0a1f00ULL}))), dec_ok(-10000000000000000LL), dec_ok(-999999999999999999LL), dec_ok((-((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2de0a1f00ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999999999999.995", {enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e7fffbULL}), 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000000000000LL), dec_ovf(), dec_ovf(), dec_ok(10000000000000000LL), dec_ovf(), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2e1050f80ULL})), dec_ok(10000000000000000LL), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2e1050f80ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 10000000000000000.00", {enc_decimal16(1000000000000000000LL, 2)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000000000000000LL), dec_ovf(), dec_ovf(), dec_ok(10000000000000000LL), dec_ovf(), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2e4000000ULL})), dec_ok(10000000000000000LL), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5421010LL} << 64) | __int128_t{0xdcc80cd2e4000000ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 999999999999999999.5", {enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e7fffbULL}), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000000000000LL), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5fa0e00ULL})), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5fa0e00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -999999999999999999.5", {enc_decimal16((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e7fffbULL})), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000000000000LL), dec_ovf(), dec_ok((-((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL}))), dec_ok((-((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5fa0e00ULL}))), dec_ok(-1000000000000000000LL), dec_ok((-((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL}))), dec_ok((-((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5fa0e00ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 999999999999999999.4", {enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e7fffaULL}), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffc4ULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025faa5f4400ULL})), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffc4ULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025faa5f4400ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 0.9999999999999999995", {enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e7fffbULL}), 19)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752216LL} << 64) | __int128_t{0xbb90a51dbb0c0000ULL})), dec_ok(((__int128_t{5421010862427522167LL} << 64) | __int128_t{0x53a673294e780000ULL}))}},
+    {"decimal 999999999999999999.49999", {enc_decimal16(((__int128_t{5421LL} << 64) | __int128_t{0x2c7e14af67f3cafULL}), 5)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5f88760ULL})), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fffceULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025fe5f88760ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 1000000000000000000", {enc_decimal16(1000000000000000000LL, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000000000000LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d63100000ULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25026110000000ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 9223372036854775807", {enc_decimal16(9223372036854775807LL, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(9223372036854775807LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(9223372036854775807LL), dec_ok(((__int128_t{49LL} << 64) | __int128_t{0xffffffffffffff9cULL})), dec_ok(((__int128_t{4999999999LL} << 64) | __int128_t{0xfffffffdabf41c00ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 9223372036854775808", {enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0x8000000000000000ULL}), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8000000000000000ULL})), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8000000000000000ULL})), dec_ok(((__int128_t{50LL} << 64) | __int128_t{0x0ULL})), dec_ok(((__int128_t{5000000000LL} << 64) | __int128_t{0x0ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -9223372036854775808", {enc_decimal16(__int128_t{std::numeric_limits<int64_t>::min()}, 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(__int128_t{std::numeric_limits<int64_t>::min()}), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(__int128_t{std::numeric_limits<int64_t>::min()}), dec_ok((-((__int128_t{50LL} << 64) | __int128_t{0x0ULL}))), dec_ok((-((__int128_t{5000000000LL} << 64) | __int128_t{0x0ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal -9223372036854775809", {enc_decimal16((-((__int128_t{0LL} << 64) | __int128_t{0x8000000000000001ULL})), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8000000000000001ULL}))), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8000000000000001ULL}))), dec_ok((-((__int128_t{50LL} << 64) | __int128_t{0x64ULL}))), dec_ok((-((__int128_t{5000000000LL} << 64) | __int128_t{0x2540be400ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 0.6000000000000000001", {enc_decimal16(6000000000000000001LL, 19)}, false,
+     {dec_ok(1), dec_ok(6), dec_ok(6), dec_ok(60), dec_ok(1), dec_ok(60), dec_ok(600000000), dec_ok(1), dec_ok(60000), dec_ok(1), dec_ok(60), dec_ok(600000000000000000LL), dec_ok(1), dec_ok(6000), dec_ok(60), dec_ok(6000000000LL), dec_ok(1), dec_ok(60), dec_ok(6000000000LL), dec_ok(((__int128_t{325260651745651330LL} << 64) | __int128_t{0x41a67113a7640000ULL})), dec_ok(((__int128_t{3252606517456513302LL} << 64) | __int128_t{0x90806ac489e80000ULL}))}},
+    {"decimal -0.6000000000000000001", {enc_decimal16(-6000000000000000001LL, 19)}, false,
+     {dec_ok(-1), dec_ok(-6), dec_ok(-6), dec_ok(-60), dec_ok(-1), dec_ok(-60), dec_ok(-600000000), dec_ok(-1), dec_ok(-60000), dec_ok(-1), dec_ok(-60), dec_ok(-600000000000000000LL), dec_ok(-1), dec_ok(-6000), dec_ok(-60), dec_ok(-6000000000LL), dec_ok(-1), dec_ok(-60), dec_ok(-6000000000LL), dec_ok((-((__int128_t{325260651745651330LL} << 64) | __int128_t{0x41a67113a7640000ULL}))), dec_ok((-((__int128_t{3252606517456513302LL} << 64) | __int128_t{0x90806ac489e80000ULL})))}},
+    {"decimal 0.4000000000000000001", {enc_decimal16(4000000000000000001LL, 19)}, false,
+     {dec_ok(0), dec_ok(4), dec_ok(4), dec_ok(40), dec_ok(0), dec_ok(40), dec_ok(400000000), dec_ok(0), dec_ok(40000), dec_ok(0), dec_ok(40), dec_ok(400000000000000000LL), dec_ok(0), dec_ok(4000), dec_ok(40), dec_ok(4000000000LL), dec_ok(0), dec_ok(40), dec_ok(4000000000LL), dec_ok(((__int128_t{216840434497100886LL} << 64) | __int128_t{0xdb0f32f3a7640000ULL})), dec_ok(((__int128_t{2168404344971008868LL} << 64) | __int128_t{0x8e97fd8489e80000ULL}))}},
+    {"decimal 0.5000000000000000000001", {enc_decimal16(((__int128_t{271LL} << 64) | __int128_t{0xcf064dd59200001ULL}), 22)}, false,
+     {dec_ok(1), dec_ok(5), dec_ok(5), dec_ok(50), dec_ok(1), dec_ok(50), dec_ok(500000000), dec_ok(1), dec_ok(50000), dec_ok(1), dec_ok(50), dec_ok(500000000000000000LL), dec_ok(1), dec_ok(5000), dec_ok(50), dec_ok(5000000000LL), dec_ok(1), dec_ok(50), dec_ok(5000000000LL), dec_ok(((__int128_t{271050543121376108LL} << 64) | __int128_t{0x807da8cea4c68000ULL})), dec_ok(((__int128_t{2710505431213761085LL} << 64) | __int128_t{0x4e898126fc10000ULL}))}},
+    {"decimal 0.0000000000000000000005", {enc_decimal16(5, 22)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5000000000000000LL), dec_ok(50000000000000000LL)}},
+    {"decimal 99999999999999999999999999999999999999", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal -99999999999999999999999999999999999999", {enc_decimal16((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}))), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal 0.99999999999999999999999999999999999999", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 38)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ok(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}))}},
+    {"decimal -0.99999999999999999999999999999999999999", {enc_decimal16((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})), 38)}, false,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-10000000000LL), dec_ok(-1), dec_ok(-100), dec_ok(-10000000000LL), dec_ok((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}))), dec_ok((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})))}},
+    {"decimal 9.9999999999999999999999999999999999999", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 37)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(1000000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(100000), dec_ok(1000), dec_ok(100000000000LL), dec_ok(10), dec_ok(1000), dec_ok(100000000000LL), dec_ok(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})), dec_ovf()}},
+    {"decimal -9.9999999999999999999999999999999999999", {enc_decimal16((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL})), 37)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-1000000), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-100000), dec_ok(-1000), dec_ok(-100000000000LL), dec_ok(-10), dec_ok(-1000), dec_ok(-100000000000LL), dec_ok((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}))), dec_ovf()}},
+    {"decimal 0.00000000000000000000000000000000000001", {enc_decimal16(1, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(1)}},
+    {"decimal -0.00000000000000000000000000000000000001", {enc_decimal16(-1, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-1)}},
+    {"decimal 0.00000000000000000000000000000000000005", {enc_decimal16(5, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(1), dec_ok(5)}},
+    {"decimal -0.00000000000000000000000000000000000005", {enc_decimal16(-5, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-1), dec_ok(-5)}},
+    {"decimal 0.00000000000000000000000000000000000015", {enc_decimal16(15, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(2), dec_ok(15)}},
+    {"decimal -0.00000000000000000000000000000000000015", {enc_decimal16(-15, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-2), dec_ok(-15)}},
+    {"decimal 0.00000000000000000000000000000000000045", {enc_decimal16(45, 38)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5), dec_ok(45)}},
+    {"decimal 10000000000000000000000000000000000000", {enc_decimal16(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal -10000000000000000000000000000000000000", {enc_decimal16((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), 0)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}))), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999999999999999999999999999999999.5", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223ffffffffbULL}), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal -9999999999999999999999999999999999999.5", {enc_decimal16((-((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223ffffffffbULL})), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}))), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999999999999999999999999999999999.4", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223ffffffffaULL}), 1)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf4369fffffffffULL})), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf()}},
+    {"decimal 9999999999999999999999999999.9999999995", {enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223ffffffffbULL}), 10)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25026110000000ULL})), dec_ok(((__int128_t{54210108624LL} << 64) | __int128_t{0x4674edea40000000ULL})), dec_ok(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223ffffffffbULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 12345678901234567890.123456789012345678", {enc_decimal16(((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL}), 18)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0xab54a98ceb1f0ad2ULL})), dec_ok(((__int128_t{66LL} << 64) | __int128_t{0xed123b0bd8203a14ULL})), dec_ok(((__int128_t{6692605942LL} << 64) | __int128_t{0xc373e0ee4e3f0ad2ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal -12345678901234567890.123456789012345678", {enc_decimal16((-((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL})), 18)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0xab54a98ceb1f0ad2ULL}))), dec_ok((-((__int128_t{66LL} << 64) | __int128_t{0xed123b0bd8203a14ULL}))), dec_ok((-((__int128_t{6692605942LL} << 64) | __int128_t{0xc373e0ee4e3f0ad2ULL}))), dec_ovf(), dec_ovf()}},
+    {"decimal 1234567890123456789012345678.9012345678", {enc_decimal16(((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL}), 10)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{66926059LL} << 64) | __int128_t{0x6d797a91be38f34fULL})), dec_ok(((__int128_t{6692605942LL} << 64) | __int128_t{0xc373e0ee4e3f0ad2ULL})), dec_ok(((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 0.12345678901234567890123456789012345678", {enc_decimal16(((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL}), 38)}, false,
+     {dec_ok(0), dec_ok(1), dec_ok(1), dec_ok(12), dec_ok(0), dec_ok(12), dec_ok(123456789), dec_ok(0), dec_ok(12346), dec_ok(0), dec_ok(12), dec_ok(123456789012345679LL), dec_ok(0), dec_ok(1235), dec_ok(12), dec_ok(1234567890), dec_ok(0), dec_ok(12), dec_ok(1234567890), dec_ok(((__int128_t{66926059427634869LL} << 64) | __int128_t{0x2d3a8e6e7c9f4b88ULL})), dec_ok(((__int128_t{669260594276348691LL} << 64) | __int128_t{0xc4499050de38f34eULL}))}},
+    {"decimal 99999999999999999999.995", {enc_decimal16(((__int128_t{5421LL} << 64) | __int128_t{0x2c7e14af67ffffbULL}), 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d63100000ULL})), dec_ok(((__int128_t{542LL} << 64) | __int128_t{0x19e0c9bab2400000ULL})), dec_ok(((__int128_t{54210108624LL} << 64) | __int128_t{0x4674edea3d050f80ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 99999999999999999999.994", {enc_decimal16(((__int128_t{5421LL} << 64) | __int128_t{0x2c7e14af67ffffaULL}), 3)}, false,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d63100000ULL})), dec_ok(((__int128_t{542LL} << 64) | __int128_t{0x19e0c9bab23fffffULL})), dec_ok(((__int128_t{54210108624LL} << 64) | __int128_t{0x4674edea3c6c7900ULL})), dec_ovf(), dec_ovf()}},
+    {"decimal 1.00000000000000000000000000000000000", {enc_decimal16(((__int128_t{5421010862427522LL} << 64) | __int128_t{0x2b878fe800000000ULL}), 35)}, false,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf()}},
+    {"decimal 0.0000000005", {enc_decimal8(5LL, 10), enc_decimal16(5, 10)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(1), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(500000000), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5), dec_ok(0), dec_ok(0), dec_ok(5), dec_ok(((__int128_t{271050543LL} << 64) | __int128_t{0x1f12813088000000ULL})), dec_ok(((__int128_t{2710505431LL} << 64) | __int128_t{0x36b90be550000000ULL}))}},
+    {"decimal 0.000000005", {enc_decimal4(5, 9), enc_decimal8(5LL, 9), enc_decimal16(5, 9)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(5000000000LL), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(50), dec_ok(0), dec_ok(0), dec_ok(50), dec_ok(((__int128_t{2710505431LL} << 64) | __int128_t{0x36b90be550000000ULL})), dec_ok(((__int128_t{27105054312LL} << 64) | __int128_t{0x233a76f520000000ULL}))}},
+    {"decimal -0.000000005", {enc_decimal4(-5, 9), enc_decimal8(-5LL, 9), enc_decimal16(-5, 9)}, false,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-5), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-5000000000LL), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(-50), dec_ok(0), dec_ok(0), dec_ok(-50), dec_ok((-((__int128_t{2710505431LL} << 64) | __int128_t{0x36b90be550000000ULL}))), dec_ok((-((__int128_t{27105054312LL} << 64) | __int128_t{0x233a76f520000000ULL})))}},
+    {"long 0", {enc_int8(0), enc_int64(0LL)}, true,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}, src_long},
+    {"long 1", {enc_int8(1), enc_int64(1LL)}, true,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf()}, src_long},
+    {"long -1", {enc_int8(-1), enc_int64(-1LL)}, true,
+     {dec_ok(-1), dec_ovf(), dec_ok(-10), dec_ok(-100), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-100000), dec_ok(-1), dec_ok(-100), dec_ovf(), dec_ok(-1), dec_ok(-10000), dec_ok(-100), dec_ok(-10000000000LL), dec_ok(-1), dec_ok(-100), dec_ok(-10000000000LL), dec_ok((-((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}))), dec_ovf()}, src_long},
+    {"long 5", {enc_int8(5), enc_int64(5LL)}, true,
+     {dec_ok(5), dec_ovf(), dec_ok(50), dec_ok(500), dec_ok(5), dec_ok(500), dec_ovf(), dec_ok(5), dec_ok(500000), dec_ok(5), dec_ok(500), dec_ovf(), dec_ok(5), dec_ok(50000), dec_ok(500), dec_ok(50000000000LL), dec_ok(5), dec_ok(500), dec_ok(50000000000LL), dec_ok(((__int128_t{2710505431213761085LL} << 64) | __int128_t{0x4c5112000000000ULL})), dec_ovf()}, src_long},
+    {"long 9", {enc_int8(9), enc_int64(9LL)}, true,
+     {dec_ok(9), dec_ovf(), dec_ok(90), dec_ok(900), dec_ok(9), dec_ok(900), dec_ovf(), dec_ok(9), dec_ok(900000), dec_ok(9), dec_ok(900), dec_ovf(), dec_ok(9), dec_ok(90000), dec_ok(900), dec_ok(90000000000LL), dec_ok(9), dec_ok(900), dec_ok(90000000000LL), dec_ok(((__int128_t{4878909776184769953LL} << 64) | __int128_t{0x895eba000000000ULL})), dec_ovf()}, src_long},
+    {"long 10", {enc_int8(10), enc_int64(10LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(1000000), dec_ok(10), dec_ok(1000), dec_ovf(), dec_ok(10), dec_ok(100000), dec_ok(1000), dec_ok(100000000000LL), dec_ok(10), dec_ok(1000), dec_ok(100000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long -10", {enc_int8(-10), enc_int64(-10LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-1000000), dec_ok(-10), dec_ok(-1000), dec_ovf(), dec_ok(-10), dec_ok(-100000), dec_ok(-1000), dec_ok(-100000000000LL), dec_ok(-10), dec_ok(-1000), dec_ok(-100000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long 99", {enc_int8(99), enc_int64(99LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(9900), dec_ok(99), dec_ok(9900), dec_ovf(), dec_ok(99), dec_ok(9900000), dec_ok(99), dec_ok(9900), dec_ovf(), dec_ok(99), dec_ok(990000), dec_ok(9900), dec_ok(990000000000LL), dec_ok(99), dec_ok(9900), dec_ok(990000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long 100", {enc_int8(100), enc_int64(100LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(10000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(10000000), dec_ok(100), dec_ok(10000), dec_ovf(), dec_ok(100), dec_ok(1000000), dec_ok(10000), dec_ok(1000000000000LL), dec_ok(100), dec_ok(10000), dec_ok(1000000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long 127", {enc_int8(127), enc_int64(127LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(12700), dec_ok(127), dec_ok(12700), dec_ovf(), dec_ok(127), dec_ok(12700000), dec_ok(127), dec_ok(12700), dec_ovf(), dec_ok(127), dec_ok(1270000), dec_ok(12700), dec_ok(1270000000000LL), dec_ok(127), dec_ok(12700), dec_ok(1270000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long -128", {enc_int8(-128), enc_int64(-128LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-12800), dec_ok(-128), dec_ok(-12800), dec_ovf(), dec_ok(-128), dec_ok(-12800000), dec_ok(-128), dec_ok(-12800), dec_ovf(), dec_ok(-128), dec_ok(-1280000), dec_ok(-12800), dec_ok(-1280000000000LL), dec_ok(-128), dec_ok(-12800), dec_ok(-1280000000000LL), dec_ovf(), dec_ovf()}, src_long},
+    {"long 999999999", {enc_int32(999999999), enc_int64(999999999LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ovf(), dec_ok(999999999), dec_ovf(), dec_ok(999999999), dec_ok(99999999900LL), dec_ovf(), dec_ok(999999999), dec_ok(9999999990000LL), dec_ok(99999999900LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL})), dec_ok(999999999), dec_ok(99999999900LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230235dc1c00ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long 1000000000", {enc_int32(1000000000), enc_int64(1000000000LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000), dec_ovf(), dec_ok(1000000000), dec_ok(100000000000LL), dec_ovf(), dec_ok(1000000000), dec_ok(10000000000000LL), dec_ok(100000000000LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL})), dec_ok(1000000000), dec_ok(100000000000LL), dec_ok(((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long -1000000000", {enc_int32(-1000000000), enc_int64(-1000000000LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000), dec_ovf(), dec_ok(-1000000000), dec_ok(-100000000000LL), dec_ovf(), dec_ok(-1000000000), dec_ok(-10000000000000LL), dec_ok(-100000000000LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL}))), dec_ok(-1000000000), dec_ok(-100000000000LL), dec_ok((-((__int128_t{0LL} << 64) | __int128_t{0x8ac7230489e80000ULL}))), dec_ovf(), dec_ovf()}, src_long},
+    {"long 2147483647", {enc_int32(2147483647), enc_int64(2147483647LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(2147483647), dec_ovf(), dec_ok(2147483647), dec_ok(214748364700LL), dec_ovf(), dec_ok(2147483647), dec_ok(21474836470000LL), dec_ok(214748364700LL), dec_ok(((__int128_t{1LL} << 64) | __int128_t{0x2a05f1fdabf41c00ULL})), dec_ok(2147483647), dec_ok(214748364700LL), dec_ok(((__int128_t{1LL} << 64) | __int128_t{0x2a05f1fdabf41c00ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long -2147483648", {enc_int32(-2147483648), enc_int64(-2147483648LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-2147483648), dec_ovf(), dec_ok(-2147483648), dec_ok(-214748364800LL), dec_ovf(), dec_ok(-2147483648), dec_ok(-21474836480000LL), dec_ok(-214748364800LL), dec_ok((-((__int128_t{1LL} << 64) | __int128_t{0x2a05f20000000000ULL}))), dec_ok(-2147483648), dec_ok(-214748364800LL), dec_ok((-((__int128_t{1LL} << 64) | __int128_t{0x2a05f20000000000ULL}))), dec_ovf(), dec_ovf()}, src_long},
+    {"long 999999999999999999", {enc_int64(999999999999999999LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ovf(), dec_ok(999999999999999999LL), dec_ovf(), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL})), dec_ok(999999999999999999LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d630fff9cULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25025ebbf41c00ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long 1000000000000000000", {enc_int64(1000000000000000000LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000000000000LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(1000000000000000000LL), dec_ok(((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d63100000ULL})), dec_ok(((__int128_t{542101086LL} << 64) | __int128_t{0x3e25026110000000ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long -1000000000000000000", {enc_int64(-1000000000000000000LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000000000000LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-1000000000000000000LL), dec_ok((-((__int128_t{5LL} << 64) | __int128_t{0x6bc75e2d63100000ULL}))), dec_ok((-((__int128_t{542101086LL} << 64) | __int128_t{0x3e25026110000000ULL}))), dec_ovf(), dec_ovf()}, src_long},
+    {"long 9223372036854775807", {enc_int64(9223372036854775807LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(9223372036854775807LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(9223372036854775807LL), dec_ok(((__int128_t{49LL} << 64) | __int128_t{0xffffffffffffff9cULL})), dec_ok(((__int128_t{4999999999LL} << 64) | __int128_t{0xfffffffdabf41c00ULL})), dec_ovf(), dec_ovf()}, src_long},
+    {"long -9223372036854775808", {enc_int64(std::numeric_limits<int64_t>::min())}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(__int128_t{std::numeric_limits<int64_t>::min()}), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(__int128_t{std::numeric_limits<int64_t>::min()}), dec_ok((-((__int128_t{50LL} << 64) | __int128_t{0x0ULL}))), dec_ok((-((__int128_t{5000000000LL} << 64) | __int128_t{0x0ULL}))), dec_ovf(), dec_ovf()}, src_long},
+    {"long -9223372036854775807", {enc_int64(-9223372036854775807LL)}, true,
+     {dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-9223372036854775807LL), dec_ovf(), dec_ovf(), dec_ovf(), dec_ok(-9223372036854775807LL), dec_ok((-((__int128_t{49LL} << 64) | __int128_t{0xffffffffffffff9cULL}))), dec_ok((-((__int128_t{4999999999LL} << 64) | __int128_t{0xfffffffdabf41c00ULL}))), dec_ovf(), dec_ovf()}, src_long},
+    {"boolean true", {enc_bool(true)}, true,
+     {dec_ok(1), dec_ovf(), dec_ok(10), dec_ok(100), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(100000), dec_ok(1), dec_ok(100), dec_ovf(), dec_ok(1), dec_ok(10000), dec_ok(100), dec_ok(10000000000LL), dec_ok(1), dec_ok(100), dec_ok(10000000000LL), dec_ok(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL})), dec_ovf()}, src_boolean},
+    {"boolean false", {enc_bool(false)}, true,
+     {dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0), dec_ok(0)}, src_boolean},
+  };
+  // clang-format on
+
+  expect_spark_decimal_cases(cases, spark_decimal_targets);
+}
+
+TEST_F(SparkDecimalTest, OtherStoredTypesAndMalformedValues)
+{
+  using pt            = variant_primitive_type;
+  using lt            = expns::variant_logical_type;
+  auto const mismatch = [](lt type) {
+    return std::pair{std::vector<decimal_cell>{dec_status(op_status::TYPE_MISMATCH)},
+                     static_cast<uint8_t>(type)};
+  };
+  auto const malformed = std::vector<decimal_cell>{dec_status(op_status::MALFORMED_VARIANT)};
+  auto const nines38   = [] {
+    __int128_t v = 0;
+    for (int i = 0; i < 38; ++i) {
+      v = v * 10 + 9;
+    }
+    return v;
+  }();
+  constexpr auto int128_min = static_cast<__int128_t>(static_cast<unsigned __int128>(1) << 127);
+  std::vector<uint8_t> const short_decimal4{make_variant_primitive(pt::DECIMAL4), 2, 0x01, 0x02};
+  std::vector<uint8_t> const short_decimal16{make_variant_primitive(pt::DECIMAL16), 0, 1, 2, 3};
+  std::vector<uint8_t> const short_long{make_variant_primitive(pt::INT64), 1, 2, 3};
+  std::vector<uint8_t> const short_int8{make_variant_primitive(pt::INT8)};
+  std::vector<uint8_t> const short_double{make_variant_primitive(pt::FLOAT64), 0, 0};
+  auto const [double_cells, double_source] = mismatch(lt::DOUBLE_VALUE);
+  auto const [float_cells, float_source]   = mismatch(lt::FLOAT_VALUE);
+  auto const [string_cells, string_source] = mismatch(lt::STRING);
+  auto const other = [&](std::string label, std::vector<std::vector<uint8_t>> encodings, lt type) {
+    auto [cells, source] = mismatch(type);
+    return decimal_case{std::move(label), std::move(encodings), false, cells, source};
+  };
+  std::vector<decimal_case> const cases{
+    // Decimals Spark rejects when it reads them (VariantUtil.checkDecimal), and truncated ones
+    {"decimal4 of 10 digits",
+     {enc_decimal4(1'000'000'000, 0), enc_decimal4(-1'000'000'000, 3)},
+     false,
+     malformed},
+    {"decimal4 of scale 10", {enc_decimal4(1, 10), enc_decimal4(0, 10)}, false, malformed},
+    {"decimal8 of 19 digits",
+     {enc_decimal8(1'000'000'000'000'000'000LL, 0),
+      enc_decimal8(std::numeric_limits<int64_t>::min(), 2)},
+     false,
+     malformed},
+    {"decimal8 of scale 19", {enc_decimal8(5, 19)}, false, malformed},
+    {"decimal16 of 39 digits",
+     {enc_decimal16(nines38 + 1, 0), enc_decimal16(-nines38 - 1, 38), enc_decimal16(int128_min, 0)},
+     false,
+     malformed},
+    {"decimal16 of scale 39", {enc_decimal16(1, 39), enc_decimal16(0, 255)}, false, malformed},
+    {"truncated decimal", {short_decimal4, short_decimal16}, false, malformed},
+    // Values longer than their slot, which the walk already finds malformed
+    {"truncated integer", {short_long, short_int8}, false, malformed},
+    // Types that are not converted to decimals natively
+    {"double",
+     {enc_float64(1.5), enc_float64(-0.0), enc_float64(1e300)},
+     false,
+     double_cells,
+     double_source},
+    {"truncated double", {short_double}, false, malformed},
+    {"float", {enc_float32(2.5f)}, false, float_cells, float_source},
+    {"string",
+     {enc_short_string("1.5"), enc_long_string("12345678901234567890")},
+     false,
+     string_cells,
+     string_source},
+    other("date", {enc_fixed(pt::DATE, 19000, 4)}, lt::DATE),
+    other("timestamp", {enc_fixed(pt::TIMESTAMP_MICROS, 1, 8)}, lt::TIMESTAMP),
+    other("timestamp_ntz", {enc_fixed(pt::TIMESTAMP_NTZ_MICROS, 1, 8)}, lt::TIMESTAMP_NTZ),
+    other("time", {enc_fixed(pt::TIME_NTZ_MICROS, 1, 8)}, lt::TIME_NTZ),
+    other("binary", {enc_binary(3)}, lt::BINARY),
+    other("uuid", {enc_uuid()}, lt::UUID),
+    other("object", {enc_object({{5, enc_decimal4(1, 0)}})}, lt::OBJECT),
+    other("array", {enc_array({enc_decimal4(1, 0)})}, lt::ARRAY),
+    {"unknown type id", {enc_primitive(25)}, false, malformed},
+    {"variant null", {enc_null()}, false, {dec_status(op_status::VARIANT_NULL)}},
+    // Decimals at the edge of what their width holds are read
+    {"decimal4 extremes",
+     {enc_decimal4(999'999'999, 9)},
+     false,
+     {dec_ok(1),
+      dec_ovf(),
+      dec_ok(10),
+      dec_ok(100),
+      dec_ok(1),
+      dec_ok(100),
+      dec_ok(999'999'999),
+      dec_ok(1),
+      dec_ok(100'000),
+      dec_ok(1)}},
+    {"decimal16 extremes",
+     {enc_decimal16(-nines38, 38)},
+     false,
+     {dec_ok(-1),
+      dec_ovf(),
+      dec_ok(-10),
+      dec_ok(-100),
+      dec_ok(-1),
+      dec_ok(-100),
+      dec_ovf(),
+      dec_ok(-1),
+      dec_ok(-100'000),
+      dec_ok(-1)}},
+  };
+  // The cells of the last two cases follow these targets
+  expect_spark_decimal_cases(
+    cases, {{1, 0}, {1, 1}, {2, 1}, {3, 2}, {9, 0}, {9, 2}, {9, 9}, {10, 0}, {10, 5}, {38, 0}});
+}
+
+namespace {
+
+/**
+ * @brief Host reference of Spark's `try_variant_get(v, '$', 'decimal(p, s)')` for a value the
+ * native code converts, written apart from the device code: the digits are rounded half up from a
+ * quotient and its remainder, and the result's digits are counted. Returns nullopt for a value
+ * that keeps the status of the plain decimal decode.
+ */
+std::optional<std::pair<uint8_t, __int128_t>> reference_spark_decimal(
+  std::vector<uint8_t> const& val, int precision, int scale, bool flagged)
+{
+  using kind = ref_source::kind;
+  if (val.empty() || (val[0] & 3) != 0) { return std::nullopt; }
+  int const type_id     = val[0] >> 2;
+  bool const is_decimal = type_id >= 8 && type_id <= 10;
+  bool const is_integer = type_id >= 3 && type_id <= 6;
+  auto const src        = parse_ref_source(val);
+  __int128_t unscaled   = 0;
+  int source_scale      = 0;
+  if (src.type == kind::MALFORMED) {
+    if (is_decimal || (flagged && is_integer)) { return std::pair{REF_MALFORMED, __int128_t{0}}; }
+    return std::nullopt;
+  }
+  if (src.type == kind::DECIMAL) {
+    unscaled     = src.unscaled;
+    source_scale = src.scale;
+  } else if (flagged && src.type == kind::LONG) {
+    unscaled = src.long_value;
+  } else if (flagged && src.type == kind::BOOLEAN) {
+    unscaled = src.boolean ? 1 : 0;
+  } else {
+    return std::nullopt;
+  }
+  auto const pow10 = [](int e) {
+    unsigned __int128 v = 1;
+    for (int i = 0; i < e; ++i) {
+      v *= 10;
+    }
+    return v;
+  };
+  auto const mag = u128_magnitude(unscaled);
+  unsigned __int128 result{};
+  if (scale >= source_scale) {
+    if (mag != 0 &&
+        static_cast<int>(u128_digits(mag).size()) + (scale - source_scale) > precision) {
+      return std::pair{REF_OVERFLOW, __int128_t{0}};
+    }
+    result = mag * pow10(scale - source_scale);
+  } else {
+    auto const divisor = pow10(source_scale - scale);
+    result             = mag / divisor;
+    if (2 * (mag % divisor) >= divisor) { ++result; }
+    if (result != 0 && static_cast<int>(u128_digits(result).size()) > precision) {
+      return std::pair{REF_OVERFLOW, __int128_t{0}};
+    }
+  }
+  auto const value = static_cast<__int128_t>(result);
+  return std::pair{REF_OK, unscaled < 0 ? -value : value};
+}
+
+struct spark_decimal_path {
+  std::string path;
+  int precision;
+  int scale;
+  bool flagged;
+  bool wide;  // a DECIMAL128 output whatever the precision
+};
+
+/**
+ * @brief Checks every Spark decimal path against the host reference: a row the walk does not
+ * locate keeps the walk's status, a value the reference converts is its result, and every other
+ * row has the status of the same path decoded without the Spark precision (the `cast_variant`
+ * decimal decode). Rows still TYPE_MISMATCH carry their stored type. Also checks that an all-zero
+ * precision list decodes as no list, and that the call without statuses gives the same columns.
+ */
+void expect_spark_decimal_matches_reference(cudf::column_view const& variant,
+                                            std::vector<spark_decimal_path> const& specs)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::string_view> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> flags;
+  std::vector<int32_t> precisions;
+  for (auto const& s : specs) {
+    paths.push_back(s.path);
+    types.push_back(spark_decimal_type(s.precision, s.scale, s.wide));
+    flags.push_back(s.flagged);
+    precisions.push_back(s.precision);
+  }
+  std::vector<std::unique_ptr<cudf::column>> walk_statuses;
+  std::vector<cudf::mutable_column_view> walk_views;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    walk_statuses.push_back(cudf::make_numeric_column(cudf::data_type{cudf::type_id::UINT8},
+                                                      variant.size(),
+                                                      cudf::mask_state::UNALLOCATED,
+                                                      stream));
+    walk_views.push_back(walk_statuses.back()->mutable_view());
+  }
+  auto const raw = expns::get_variant_fields(variant, paths, walk_views, stream);
+
+  expns::extract_variant_fields_options options;
+  options.return_statuses = true;
+  auto const plain = expns::extract_typed_variant_fields(variant, paths, types, options, stream);
+  options.spark_decimal_precisions = std::vector<int32_t>(paths.size(), 0);
+  auto const zeros = expns::extract_typed_variant_fields(variant, paths, types, options, stream);
+  options.spark_decimal_precisions = precisions;
+  options.spark_try_cast           = flags;
+  options.return_source_types      = true;
+  auto const got = expns::extract_typed_variant_fields(variant, paths, types, options, stream);
+  options.return_statuses     = false;
+  options.return_source_types = false;
+  auto const bare = expns::extract_typed_variant_fields(variant, paths, types, options, stream);
+
+  cudf::size_type total_converted = 0;
+  for (std::size_t i = 0; i < specs.size(); ++i) {
+    auto const& spec = specs[i];
+    SCOPED_TRACE("path " + std::to_string(i) + ": " + spec.path + " as decimal(" +
+                 std::to_string(spec.precision) + ", " + std::to_string(spec.scale) + ") in " +
+                 cudf::type_to_name(types[i]) + (spec.flagged ? " (try)" : ""));
+    auto const index  = static_cast<cudf::size_type>(i);
+    auto const column = got.columns->get_column(index).view();
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(plain.columns->get_column(index),
+                                   zeros.columns->get_column(index));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*plain.statuses[i], *zeros.statuses[i]);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(bare.columns->get_column(index), column);
+    EXPECT_EQ(bare.status_counts[i], got.status_counts[i]);
+
+    auto const raw_list    = cudf::lists_column_view{raw->get_column(index).view()};
+    auto const raw_offsets = cudf::test::to_host<cudf::size_type>(raw_list.offsets()).first;
+    auto const raw_bytes   = cudf::test::to_host<uint8_t>(raw_list.child()).first;
+    auto const walk        = cudf::test::to_host<uint8_t>(*walk_statuses[i]).first;
+    auto const statuses    = cudf::test::to_host<uint8_t>(*got.statuses[i]).first;
+    auto const plain_st    = cudf::test::to_host<uint8_t>(*plain.statuses[i]).first;
+    auto const sources     = cudf::test::to_host<uint8_t>(*got.source_types[i]).first;
+    auto const logical     = cudf::test::to_host<uint8_t>(
+                           *expns::get_variant_type_id(raw->get_column(index).view(), stream))
+                           .first;
+    auto const values = decimal_unscaled(column);
+    auto const mask =
+      column.nullable() ? cudf::test::bitmask_to_host(column) : std::vector<cudf::bitmask_type>{};
+    std::vector<cudf::size_type> mismatch_counts(expns::num_variant_logical_types, 0);
+    cudf::size_type converted = 0;
+    for (std::size_t row = 0; row < statuses.size(); ++row) {
+      bool const is_valid = mask.empty() || cudf::bit_is_set(mask.data(), row);
+      EXPECT_EQ(is_valid, statuses[row] == REF_OK) << "row " << row;
+      std::optional<std::pair<uint8_t, __int128_t>> expected;
+      if (walk[row] == REF_OK) {
+        std::vector<uint8_t> const val(raw_bytes.begin() + raw_offsets[row],
+                                       raw_bytes.begin() + raw_offsets[row + 1]);
+        expected = reference_spark_decimal(val, spec.precision, spec.scale, spec.flagged);
+      }
+      if (expected.has_value()) {
+        ++converted;
+        EXPECT_EQ(int{statuses[row]}, int{expected->first}) << "row " << row;
+        if (statuses[row] == REF_OK && expected->first == REF_OK) {
+          EXPECT_EQ(i128_text(values[row]), i128_text(expected->second)) << "row " << row;
+        }
+      } else {
+        EXPECT_EQ(int{statuses[row]}, int{plain_st[row]}) << "row " << row;
+      }
+      if (statuses[row] == REF_MISMATCH) {
+        EXPECT_EQ(int{sources[row]}, int{logical[row]}) << "row " << row;
+        ++mismatch_counts[logical[row]];
+      } else {
+        EXPECT_EQ(int{sources[row]}, int{expns::variant_no_source_type}) << "row " << row;
+      }
+    }
+    EXPECT_EQ(std::vector<cudf::size_type>(got.source_type_counts[i].begin(),
+                                           got.source_type_counts[i].end()),
+              mismatch_counts);
+    total_converted += converted;
+  }
+  EXPECT_GT(total_converted, 0);
+}
+
+// Random decimals weighted to what the Spark decimal decode decides: values whose dropped digits
+// are exactly half (or just below or above) at random positions, values at and around a power of
+// ten, at every width they fit (and one digit or scale past), plus every value of
+// `random_try_cast_values`
+std::vector<std::vector<uint8_t>> random_spark_decimal_values(std::size_t count, uint64_t seed)
+{
+  std::mt19937_64 gen{seed};
+  auto const pow10 = [](int e) {
+    __int128_t v = 1;
+    for (int i = 0; i < e; ++i) {
+      v *= 10;
+    }
+    return v;
+  };
+  auto const others = random_try_cast_values(count, seed + 1);
+  // The narrowest width that holds the digits and scale, or a random wider one
+  auto const encode = [&](__int128_t u, int scale) {
+    int const digits = static_cast<int>(u128_digits(u128_magnitude(u)).size());
+    int width        = digits <= 9 && scale <= 9 ? 0 : (digits <= 18 && scale <= 18 ? 1 : 2);
+    if (width < 2 && gen() % 3 == 0) { width += 1 + static_cast<int>(gen() % (2 - width)); }
+    if (width == 0) { return enc_decimal4(static_cast<int32_t>(u), static_cast<uint8_t>(scale)); }
+    if (width == 1) { return enc_decimal8(static_cast<int64_t>(u), static_cast<uint8_t>(scale)); }
+    return enc_decimal16(u, static_cast<uint8_t>(scale));
+  };
+  std::vector<std::vector<uint8_t>> out;
+  for (std::size_t i = 0; i < count; ++i) {
+    switch (gen() % 4) {
+      case 0: {
+        // A prefix, then a dropped part of `drop` digits that is half, or half +- 1
+        int const scale   = 1 + static_cast<int>(gen() % 38);
+        int const drop    = 1 + static_cast<int>(gen() % static_cast<uint64_t>(scale));
+        int const max_pre = 38 - drop;
+        int const pre     = static_cast<int>(gen() % static_cast<uint64_t>(max_pre + 1));
+        __int128_t prefix = 0;
+        for (int d = 0; d < pre; ++d) {
+          prefix = prefix * 10 + static_cast<int>(gen() % 10);
+        }
+        auto const half = 5 * pow10(drop - 1);
+        auto const off  = drop > 1 ? static_cast<__int128_t>(static_cast<int>(gen() % 3) - 1) : 0;
+        __int128_t u    = prefix * pow10(drop) + half + off;
+        if (gen() % 2 == 0) { u = -u; }
+        out.push_back(encode(u, scale));
+        break;
+      }
+      case 1: {
+        // 10^k - 1, 10^k, 10^k - half a unit of a lower digit, ...
+        int const k     = 1 + static_cast<int>(gen() % 38);
+        int const scale = static_cast<int>(gen() % 39);
+        __int128_t u    = pow10(k);
+        switch (gen() % 4) {
+          case 0: u -= 1; break;
+          case 1: break;
+          case 2: u -= 5 * pow10(static_cast<int>(gen() % static_cast<uint64_t>(k))); break;
+          default: u -= pow10(static_cast<int>(gen() % static_cast<uint64_t>(k))) / 2 + 1;
+        }
+        if (u128_digits(u128_magnitude(u)).size() > 38) { u -= 1; }
+        if (gen() % 2 == 0) { u = -u; }
+        out.push_back(encode(u, scale));
+        break;
+      }
+      default: out.push_back(others[i]);
+    }
+  }
+  return out;
+}
+
+// Targets for the random tests: every precision boundary, scale 0 and scale = precision, and a
+// few in between
+std::vector<std::pair<int, int>> const random_decimal_targets{{1, 0},
+                                                              {1, 1},
+                                                              {3, 3},
+                                                              {5, 2},
+                                                              {9, 0},
+                                                              {9, 4},
+                                                              {9, 9},
+                                                              {12, 6},
+                                                              {18, 0},
+                                                              {18, 9},
+                                                              {18, 18},
+                                                              {19, 0},
+                                                              {25, 7},
+                                                              {38, 0},
+                                                              {38, 19},
+                                                              {38, 38}};
+
+}  // namespace
+
+TEST_F(SparkDecimalTest, RandomValuesMatchReference)
+{
+  auto const values = random_spark_decimal_values(20'000, 20261129);
+  auto const meta   = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  std::vector<bool> valid;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    val_rows.push_back(
+      enc_object({{0, values[i]}, {3, enc_object({{5, values[(i * 7) % values.size()]}})}}));
+    valid.push_back(i % 97 != 0);
+  }
+  auto const col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows, valid);
+  std::vector<spark_decimal_path> specs;
+  for (auto const& [p, s] : random_decimal_targets) {
+    specs.push_back({"a", p, s, true, false});
+    specs.push_back({"$.o.x", p, s, true, false});
+    specs.push_back({"a", p, s, false, false});
+    specs.push_back({"a", p, s, true, true});
+  }
+  expect_spark_decimal_matches_reference(col, specs);
+  auto const sliced = cudf::slice(col, {1'111, 17'777}).front();
+  expect_spark_decimal_matches_reference(sliced, specs);
+}
+
+TEST_F(SparkDecimalTest, MixedPathsMatchReference)
+{
+  // The fused tests' input: every path as several decimal targets, flagged or not, among paths of
+  // other types (the plain decode and the TRY cast of other targets in the same call)
+  auto const col = make_fused_input(4'001);
+  std::vector<spark_decimal_path> specs;
+  for (auto const& path : fused_paths) {
+    for (auto const& [p, s] : std::vector<std::pair<int, int>>{{9, 2}, {18, 0}, {38, 10}}) {
+      specs.push_back({path, p, s, true, false});
+      specs.push_back({path, p, s, false, false});
+    }
+  }
+  expect_spark_decimal_matches_reference(col, specs);
+
+  // Decimal paths mixed with string, integer and plain decimal paths in one call
+  std::vector<std::string_view> const paths{"a", "b", "s", "a", "b", "a"};
+  std::vector<cudf::data_type> const types{spark_decimal_type(10, 2),
+                                           cudf::data_type{cudf::type_id::STRING},
+                                           cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                           spark_decimal_type(38, 38),
+                                           cudf::data_type{cudf::type_id::INT32}};
+  auto const stream = cudf::test::get_default_stream();
+  expns::extract_variant_fields_options options;
+  options.return_statuses          = true;
+  options.spark_try_cast           = {true, true, true, false, false, false};
+  options.spark_decimal_precisions = {10, 0, 0, 0, 38, 0};
+  auto const got = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    SCOPED_TRACE(i);
+    std::vector<std::string_view> const one{paths[i]};
+    std::vector<cudf::data_type> const one_type{types[i]};
+    expns::extract_variant_fields_options alone;
+    alone.return_statuses          = true;
+    alone.spark_try_cast           = {options.spark_try_cast[i]};
+    alone.spark_decimal_precisions = {options.spark_decimal_precisions[i]};
+    auto const single = expns::extract_typed_variant_fields(col, one, one_type, alone, stream);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(single.columns->get_column(0),
+                                   got.columns->get_column(static_cast<cudf::size_type>(i)));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*single.statuses[0], *got.statuses[i]);
+  }
+}
+
+TEST_F(SparkDecimalTest, RejectsInvalidPrecisions)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const col    = make_xyz_three_row_variant();
+  std::vector<std::string_view> const paths{"x", "y"};
+  auto const extract = [&](std::vector<cudf::data_type> const& types,
+                           std::vector<int32_t> precisions,
+                           std::vector<bool> flags = {}) {
+    expns::extract_variant_fields_options options;
+    options.spark_decimal_precisions = std::move(precisions);
+    options.spark_try_cast           = std::move(flags);
+    return expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  };
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  auto const d32   = [](int s) { return cudf::data_type{cudf::type_id::DECIMAL32, s}; };
+  auto const d64   = [](int s) { return cudf::data_type{cudf::type_id::DECIMAL64, s}; };
+  auto const d128  = [](int s) { return cudf::data_type{cudf::type_id::DECIMAL128, s}; };
+  // Not one per path
+  EXPECT_THROW(static_cast<void>(extract({int64, d64(-2)}, {10})), std::invalid_argument);
+  // A precision for a type that is not a decimal
+  EXPECT_THROW(static_cast<void>(extract({int64, d64(-2)}, {10, 10})), std::invalid_argument);
+  EXPECT_THROW(
+    static_cast<void>(extract({cudf::data_type{cudf::type_id::STRING}, d64(-2)}, {1, 0})),
+    std::invalid_argument);
+  // More digits than the type holds, a negative precision, a negative Spark scale, a scale above
+  // the precision
+  EXPECT_THROW(static_cast<void>(extract({d32(0), d64(-2)}, {10, 0})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d64(0), d64(-2)}, {19, 0})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d128(0), d64(-2)}, {39, 0})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d128(0), d64(-2)}, {-1, 0})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d64(1), d64(-2)}, {10, 0})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d64(-11), d64(-2)}, {10, 0})), std::invalid_argument);
+  // A TRY cast flag for a decimal path needs a precision
+  EXPECT_THROW(static_cast<void>(extract({d64(-2), d64(-2)}, {}, {true, false})),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract({d64(-2), d64(-2)}, {0, 10}, {true, false})),
+               std::invalid_argument);
+  // Valid: the narrowest and widest types, scale 0 and scale = precision, with and without flags
+  EXPECT_NO_THROW(static_cast<void>(extract({d32(0), d32(-9)}, {1, 9})));
+  EXPECT_NO_THROW(static_cast<void>(extract({d64(-18), d128(-38)}, {18, 38}, {true, true})));
+  EXPECT_NO_THROW(static_cast<void>(extract({d128(0), int64}, {1, 0}, {false, true})));
+}

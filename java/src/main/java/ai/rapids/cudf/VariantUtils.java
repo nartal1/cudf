@@ -688,6 +688,71 @@ public class VariantUtils {
   public static VariantOperationResult[] extractTypedVariantFields(
       ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
       boolean[] sparkTryCast, long unknownTypeMask, boolean withStatus, boolean withSourceTypes) {
+    return extractTypedVariantFields(variantStruct, paths, targetTypes, anyWidthInteger,
+        sparkTryCast, null, unknownTypeMask, withStatus, withSourceTypes);
+  }
+
+  /**
+   * Like {@link #extractTypedVariantFields(ColumnView, String[], DType[], boolean[], boolean[],
+   * long, boolean, boolean)}, and a DECIMAL32, DECIMAL64 or DECIMAL128 path with a nonzero
+   * {@code sparkDecimalPrecisions} entry {@code p} is decoded as Spark's
+   * {@code try_variant_get(v, path, 'decimal(p, s)')} does, {@code s} being the negated scale of
+   * its target type ({@code DType.create(DECIMAL64, -2)} is {@code decimal(p, 2)}). A path whose
+   * entry is 0 keeps the decoding of the other overloads, which truncates.
+   *
+   * <p>The status of a row of such a path, whose value is null unless the status is
+   * {@link VariantOperationStatus#SUCCESS}:
+   * <ul>
+   *   <li>a stored decimal of any width: {@link VariantOperationStatus#SUCCESS} with the value
+   *       rescaled to {@code s} rounding half away from zero ({@code ROUND_HALF_UP});
+   *       {@link VariantOperationStatus#OVERFLOW} when that needs more than {@code p} digits
+   *       (Spark's TRY cast gives null, so the row is final);
+   *       {@link VariantOperationStatus#MALFORMED_VARIANT} when Spark cannot read the decimal
+   *       (a truncated payload, or more than 9, 18 or 38 digits or a scale above that for the
+   *       4, 8 and 16 byte widths, which fails Spark's query);</li>
+   *   <li>an integer of any width (as BIGINT) or a boolean (as 1 or 0), when the path's
+   *       {@code sparkTryCast} flag is set: {@link VariantOperationStatus#SUCCESS} with the exact
+   *       value, or {@link VariantOperationStatus#OVERFLOW} when it needs more than {@code p}
+   *       digits at scale {@code s}; without the flag,
+   *       {@link VariantOperationStatus#TYPE_MISMATCH};</li>
+   *   <li>any other stored type (DOUBLE, FLOAT, STRING, dates, timestamps, binary, UUID, objects,
+   *       arrays): {@link VariantOperationStatus#TYPE_MISMATCH}, with its stored type when
+   *       {@code withSourceTypes} is set;</li>
+   *   <li>a missing path, a Variant null, a null row, a malformed Variant or an unknown type: the
+   *       status every other target gets.</li>
+   * </ul>
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array of supported target types, parallel to {@code paths}
+   * @param anyWidthInteger null, or one flag per path; a set flag needs an INT8, INT16, INT32 or
+   *                        INT64 target type
+   * @param sparkTryCast null, or one flag per path; a set flag needs a BOOL8, INT8, INT16,
+   *                     INT32, INT64, FLOAT32, FLOAT64 or STRING target type, or a decimal
+   *                     target type with a nonzero {@code sparkDecimalPrecisions} entry
+   * @param sparkDecimalPrecisions null, or one entry per path: 0, or for a decimal target type of
+   *                               scale {@code -s} a precision {@code p} with
+   *                               {@code 0 <= s <= p <= } the type's maximum precision (9, 18
+   *                               or 38)
+   * @param unknownTypeMask bit {@code i} set marks Variant primitive type ID {@code i} as unknown
+   *                        to the caller; 0 marks none. Only steps before a path's last are
+   *                        checked
+   * @param withStatus whether each result also holds its per-row status column
+   * @param withSourceTypes whether each result also holds its source type column and counts
+   * @return one owning result per path, in path order; the caller must close each element
+   * @throws NullPointerException if a required argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ, a target type is unsupported, a
+   *                                  flagged any-width target type is not a signed integer, a
+   *                                  flagged TRY cast target type is not one listed above, or a
+   *                                  precision is invalid for its target type
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] extractTypedVariantFields(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
+      boolean[] sparkTryCast, int[] sparkDecimalPrecisions, long unknownTypeMask,
+      boolean withStatus, boolean withSourceTypes) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
     int[] typeIds = new int[paths.length];
@@ -704,20 +769,47 @@ public class VariantUtils {
         }
       }
     }
+    if (sparkDecimalPrecisions != null) {
+      if (sparkDecimalPrecisions.length != paths.length) {
+        throw new IllegalArgumentException("sparkDecimalPrecisions length " +
+            sparkDecimalPrecisions.length + " does not match paths length " + paths.length);
+      }
+      for (int i = 0; i < paths.length; i++) {
+        int precision = sparkDecimalPrecisions[i];
+        if (precision == 0) {
+          continue;
+        }
+        DType type = targetTypes[i];
+        if (!type.isDecimalType()) {
+          throw new IllegalArgumentException(
+              "a Spark decimal precision needs a decimal target type, found " + type);
+        }
+        int scale = -type.getScale();
+        if (precision < 1 || precision > type.getDecimalMaxPrecision() || scale < 0 ||
+            scale > precision) {
+          throw new IllegalArgumentException("invalid Spark decimal precision " + precision +
+              " for target type " + type);
+        }
+      }
+    }
     if (sparkTryCast != null) {
       if (sparkTryCast.length != paths.length) {
         throw new IllegalArgumentException("sparkTryCast length " + sparkTryCast.length +
             " does not match paths length " + paths.length);
       }
       for (int i = 0; i < paths.length; i++) {
-        if (sparkTryCast[i] && !TRY_CAST_TYPE_IDS.contains(targetTypes[i].getTypeId())) {
+        boolean sparkDecimal = sparkDecimalPrecisions != null && sparkDecimalPrecisions[i] != 0;
+        if (sparkTryCast[i] && !sparkDecimal &&
+            !TRY_CAST_TYPE_IDS.contains(targetTypes[i].getTypeId())) {
           throw new IllegalArgumentException(
-              "unsupported Variant TRY cast target type: " + targetTypes[i]);
+              "unsupported Variant TRY cast target type: " + targetTypes[i] +
+              (targetTypes[i].isDecimalType() ? " without a Spark decimal precision" : ""));
         }
       }
     }
     long[] handles = extractTypedVariantFields(variantStruct.getNativeView(), paths, typeIds,
-        scales, anyWidthInteger, sparkTryCast, unknownTypeMask, withStatus, withSourceTypes);
+        scales, anyWidthInteger, sparkTryCast, sparkDecimalPrecisions, unknownTypeMask,
+        withStatus, withSourceTypes);
     return toTypedResults(handles, paths.length, withStatus, withSourceTypes);
   }
 
@@ -804,6 +896,6 @@ public class VariantUtils {
   // when withSourceTypes.
   private static native long[] extractTypedVariantFields(
       long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
-      boolean[] anyWidthInteger, boolean[] sparkTryCast, long unknownTypeMask, boolean withStatus,
-      boolean withSourceTypes);
+      boolean[] anyWidthInteger, boolean[] sparkTryCast, int[] sparkDecimalPrecisions,
+      long unknownTypeMask, boolean withStatus, boolean withSourceTypes);
 }
