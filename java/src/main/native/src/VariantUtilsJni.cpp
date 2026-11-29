@@ -402,7 +402,8 @@ Java_ai_rapids_cudf_VariantUtils_extractTypedVariantFields(JNIEnv* env,
                                                            jintArray j_scales,
                                                            jbooleanArray j_any_width_integer,
                                                            jlong unknown_type_mask,
-                                                           jboolean with_status)
+                                                           jboolean with_status,
+                                                           jboolean with_source_types)
 {
   JNI_NULL_CHECK(env, variant_struct_handle, "variant struct column is null", nullptr);
   JNI_NULL_CHECK(env, j_paths, "paths is null", nullptr);
@@ -435,30 +436,45 @@ Java_ai_rapids_cudf_VariantUtils_extractTypedVariantFields(JNIEnv* env,
         options.any_width_integer.push_back(any_width[i] != JNI_FALSE);
       }
     }
-    options.unknown_type_mask = static_cast<uint64_t>(unknown_type_mask);
-    options.return_statuses   = with_status;
+    options.unknown_type_mask   = static_cast<uint64_t>(unknown_type_mask);
+    options.return_statuses     = with_status;
+    options.return_source_types = with_source_types;
 
     auto extracted =
       expns::extract_typed_variant_fields(variant_struct, paths, types, options, stream, mr);
 
     // The value handles in path order, then the status handles in path order when requested, then
-    // each path's status counts. Every fallible JNI step happens before any column is released.
-    auto const num_paths    = static_cast<int>(paths.size());
-    auto const num_handles  = num_paths * (with_status ? 2 : 1);
-    auto const counts_start = num_handles;
-    cudf::jni::native_jlongArray result(
-      env, num_handles + num_paths * expns::num_variant_operation_statuses);
+    // the source type handles in path order when requested, then each path's status counts, then
+    // each path's source type counts when requested. Every fallible JNI step happens before any
+    // column is released.
+    auto const num_paths   = static_cast<int>(paths.size());
+    auto const num_handles = num_paths * (1 + (with_status ? 1 : 0) + (with_source_types ? 1 : 0));
+    auto const source_types_start = num_paths * (with_status ? 2 : 1);
+    auto const counts_start       = num_handles;
+    auto const type_counts_start = counts_start + num_paths * expns::num_variant_operation_statuses;
+    auto const result_size =
+      type_counts_start + (with_source_types ? num_paths * expns::num_variant_logical_types : 0);
+    cudf::jni::native_jlongArray result(env, result_size);
     auto* const out = result.data();
     for (int i = 0; i < num_paths; ++i) {
       auto const& counts = extracted.status_counts[i];
       for (int s = 0; s < expns::num_variant_operation_statuses; ++s) {
         out[counts_start + i * expns::num_variant_operation_statuses + s] = counts[s];
       }
+      if (with_source_types) {
+        auto const& type_counts = extracted.source_type_counts[i];
+        for (int t = 0; t < expns::num_variant_logical_types; ++t) {
+          out[type_counts_start + i * expns::num_variant_logical_types + t] = type_counts[t];
+        }
+      }
     }
     auto columns = extracted.columns->release();
     for (int i = 0; i < num_paths; ++i) {
       out[i] = cudf::jni::release_as_jlong(columns[i]);
       if (with_status) { out[num_paths + i] = cudf::jni::release_as_jlong(extracted.statuses[i]); }
+      if (with_source_types) {
+        out[source_types_start + i] = cudf::jni::release_as_jlong(extracted.source_types[i]);
+      }
     }
     return result.get_jArray();
   }

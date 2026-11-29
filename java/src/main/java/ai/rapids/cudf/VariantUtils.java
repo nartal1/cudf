@@ -583,6 +583,41 @@ public class VariantUtils {
   public static VariantOperationResult[] extractTypedVariantFields(
       ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
       long unknownTypeMask, boolean withStatus) {
+    return extractTypedVariantFields(variantStruct, paths, targetTypes, anyWidthInteger,
+        unknownTypeMask, withStatus, false);
+  }
+
+  /**
+   * Like {@link #extractTypedVariantFields(ColumnView, String[], DType[], boolean[], long,
+   * boolean)}, and when {@code withSourceTypes} is set each result also holds the stored type of
+   * its {@link VariantOperationStatus#TYPE_MISMATCH} rows: a source type column
+   * ({@link VariantOperationResult#getSourceTypes()}) and the number of those rows of each stored
+   * type ({@link VariantOperationResult#getSourceTypeCounts()}). Both come from the same native
+   * pass, and the counts with the status counts, with no further device synchronization.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array of supported target types, parallel to {@code paths}
+   * @param anyWidthInteger null, or one flag per path; a set flag needs an INT8, INT16, INT32 or
+   *                        INT64 target type
+   * @param unknownTypeMask bit {@code i} set marks Variant primitive type ID {@code i} as unknown
+   *                        to the caller; 0 marks none. Only steps before a path's last are
+   *                        checked
+   * @param withStatus whether each result also holds its per-row status column
+   * @param withSourceTypes whether each result also holds its source type column and counts; when
+   *                        false, {@link VariantOperationResult#getSourceTypes()} and
+   *                        {@link VariantOperationResult#getSourceTypeCounts()} return null
+   * @return one owning result per path, in path order; the caller must close each element
+   * @throws NullPointerException if a required argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ, a target type is unsupported or
+   *                                  a flagged target type is not a signed integer
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] extractTypedVariantFields(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes, boolean[] anyWidthInteger,
+      long unknownTypeMask, boolean withStatus, boolean withSourceTypes) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
     int[] typeIds = new int[paths.length];
@@ -600,32 +635,43 @@ public class VariantUtils {
       }
     }
     long[] handles = extractTypedVariantFields(variantStruct.getNativeView(), paths, typeIds,
-        scales, anyWidthInteger, unknownTypeMask, withStatus);
-    return toTypedResults(handles, paths.length, withStatus);
+        scales, anyWidthInteger, unknownTypeMask, withStatus, withSourceTypes);
+    return toTypedResults(handles, paths.length, withStatus, withSourceTypes);
   }
 
   /**
-   * Wrap the value handles, the optional status handles and the status counts that
-   * {@code extractTypedVariantFields} returns. On failure every column is closed exactly once
-   * before the exception propagates.
+   * Wrap the value handles, the optional status and source type handles, the status counts and
+   * the optional source type counts that {@code extractTypedVariantFields} returns. On failure
+   * every column is closed exactly once before the exception propagates.
    */
   private static VariantOperationResult[] toTypedResults(
-      long[] handles, int numPaths, boolean withStatus) {
+      long[] handles, int numPaths, boolean withStatus, boolean withSourceTypes) {
     int numStatuses = VariantOperationStatus.values().length;
-    int numHandles = withStatus ? 2 * numPaths : numPaths;
-    if (handles.length != numHandles + numPaths * numStatuses) {
+    int numTypes = VariantLogicalType.values().length;
+    int numHandles = numPaths * (1 + (withStatus ? 1 : 0) + (withSourceTypes ? 1 : 0));
+    int countsStart = numHandles;
+    int typeCountsStart = countsStart + numPaths * numStatuses;
+    int expected = typeCountsStart + (withSourceTypes ? numPaths * numTypes : 0);
+    if (handles.length != expected) {
       // The handles cannot be told apart from the counts, so nothing can be closed safely
       throw new IllegalStateException("unexpected Variant result length " + handles.length);
     }
     long[] columnHandles = Arrays.copyOf(handles, numHandles);
     ColumnVector[] columns = toColumns(columnHandles, numHandles);
+    int sourceTypesStart = withStatus ? 2 * numPaths : numPaths;
     VariantOperationResult[] results = new VariantOperationResult[numPaths];
     try {
       for (int i = 0; i < numPaths; i++) {
-        int start = numHandles + i * numStatuses;
+        int start = countsStart + i * numStatuses;
         long[] counts = Arrays.copyOfRange(handles, start, start + numStatuses);
+        long[] typeCounts = null;
+        if (withSourceTypes) {
+          int typeStart = typeCountsStart + i * numTypes;
+          typeCounts = Arrays.copyOfRange(handles, typeStart, typeStart + numTypes);
+        }
         results[i] = new VariantOperationResult(
-            columns[i], withStatus ? columns[numPaths + i] : null, counts);
+            columns[i], withStatus ? columns[numPaths + i] : null, counts,
+            withSourceTypes ? columns[sourceTypesStart + i] : null, typeCounts);
       }
       return results;
     } catch (Throwable t) {
@@ -671,8 +717,11 @@ public class VariantUtils {
       boolean withStatus);
 
   // Returns paths.length value handles, then paths.length status handles when withStatus, then
-  // paths.length * (number of statuses) status counts.
+  // paths.length source type handles when withSourceTypes, then paths.length * (number of
+  // statuses) status counts, then paths.length * (number of logical types) source type counts
+  // when withSourceTypes.
   private static native long[] extractTypedVariantFields(
       long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
-      boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus);
+      boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus,
+      boolean withSourceTypes);
 }

@@ -29,6 +29,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -3968,9 +3969,34 @@ std::vector<std::pair<cudf::data_type, bool>> fused_targets()
 }
 
 /**
+ * @brief The source types `extract_typed_variant_fields` should return for a path: the logical
+ * type of the raw value of every `TYPE_MISMATCH` row (`get_variant_type_id` of the bytes that
+ * `get_variant_fields` located), and `variant_no_source_type` elsewhere, with their counts.
+ */
+std::pair<std::vector<uint8_t>, std::vector<cudf::size_type>> reference_source_types(
+  cudf::column_view const& raw_column, cudf::column_view const& final_status)
+{
+  auto const stream         = cudf::test::get_default_stream();
+  auto const logical        = expns::get_variant_type_id(raw_column, stream);
+  auto const [types, valid] = cudf::test::to_host<uint8_t>(*logical);
+  auto const statuses       = cudf::test::to_host<uint8_t>(final_status).first;
+  std::vector<uint8_t> expected(statuses.size(), expns::variant_no_source_type);
+  std::vector<cudf::size_type> counts(expns::num_variant_logical_types, 0);
+  for (std::size_t row = 0; row < statuses.size(); ++row) {
+    if (statuses[row] != static_cast<uint8_t>(op_status::TYPE_MISMATCH)) { continue; }
+    EXPECT_TRUE(valid.empty() || cudf::bit_is_set(valid.data(), row)) << "row " << row;
+    expected[row] = types[row];
+    ++counts.at(types[row]);
+  }
+  return {expected, counts};
+}
+
+/**
  * @brief Checks `extract_typed_variant_fields` against `get_variant_fields` followed by
  * `cast_variant` (or `cast_variant_integer`) with the walk's statuses, path by path: the values,
- * the statuses, the status counts and the null counts, with and without returned statuses.
+ * the statuses, the status counts and the null counts, with and without returned statuses. The
+ * call with statuses also returns source types, which are checked against
+ * `reference_source_types`; the call without returns none.
  */
 void expect_fused_matches_reference(cudf::column_view const& variant,
                                     std::vector<std::string> const& paths,
@@ -3984,17 +4010,23 @@ void expect_fused_matches_reference(cudf::column_view const& variant,
   auto const raw = expns::get_variant_fields(variant, path_views, status.views, stream);
 
   expns::extract_variant_fields_options options;
-  options.any_width_integer = any_width;
-  options.return_statuses   = true;
+  options.any_width_integer   = any_width;
+  options.return_statuses     = true;
+  options.return_source_types = true;
   auto const got = expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
-  options.return_statuses = false;
+  options.return_statuses     = false;
+  options.return_source_types = false;
   auto const got_no_status =
     expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
 
   ASSERT_EQ(got.columns->num_columns(), static_cast<cudf::size_type>(paths.size()));
   ASSERT_EQ(got.statuses.size(), paths.size());
   ASSERT_EQ(got.status_counts.size(), paths.size());
+  ASSERT_EQ(got.source_types.size(), paths.size());
+  ASSERT_EQ(got.source_type_counts.size(), paths.size());
   EXPECT_TRUE(got_no_status.statuses.empty());
+  EXPECT_TRUE(got_no_status.source_types.empty());
+  EXPECT_TRUE(got_no_status.source_type_counts.empty());
 
   for (std::size_t i = 0; i < paths.size(); ++i) {
     SCOPED_TRACE("path " + std::to_string(i) + ": " + paths[i] + " as " +
@@ -4019,6 +4051,16 @@ void expect_fused_matches_reference(cudf::column_view const& variant,
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(
       got_no_status.columns->get_column(static_cast<cudf::size_type>(i)), *expected);
     EXPECT_EQ(got_no_status.status_counts[i], got.status_counts[i]);
+
+    auto const [expected_sources, expected_source_counts] =
+      reference_source_types(raw_column, *status.columns[i]);
+    EXPECT_EQ(got.source_types[i]->type().id(), cudf::type_id::UINT8);
+    EXPECT_FALSE(got.source_types[i]->nullable());
+    auto const got_sources = cudf::test::to_host<uint8_t>(*got.source_types[i]).first;
+    EXPECT_EQ(std::vector<uint8_t>(got_sources.begin(), got_sources.end()), expected_sources);
+    EXPECT_EQ(std::vector<cudf::size_type>(got.source_type_counts[i].begin(),
+                                           got.source_type_counts[i].end()),
+              expected_source_counts);
   }
 }
 
@@ -4171,21 +4213,145 @@ TEST_F(ExtractTypedVariantFieldsTest, EmptyInputAndNoPaths)
   std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::STRING},
                                            cudf::data_type{cudf::type_id::DECIMAL64, -3}};
   expns::extract_variant_fields_options options;
-  options.return_statuses = true;
+  options.return_statuses     = true;
+  options.return_source_types = true;
   auto const got = expns::extract_typed_variant_fields(*variant, paths, types, options, stream);
   ASSERT_EQ(got.columns->num_columns(), 2);
+  ASSERT_EQ(got.source_types.size(), 2);
+  ASSERT_EQ(got.source_type_counts.size(), 2);
   for (int i = 0; i < 2; ++i) {
     EXPECT_EQ(got.columns->get_column(i).type(), types[i]);
     EXPECT_EQ(got.columns->get_column(i).size(), 0);
     EXPECT_EQ(got.statuses[i]->size(), 0);
     EXPECT_EQ(got.statuses[i]->type().id(), cudf::type_id::UINT8);
     EXPECT_EQ(got.status_counts[i], (std::array<cudf::size_type, 9>{}));
+    EXPECT_EQ(got.source_types[i]->size(), 0);
+    EXPECT_EQ(got.source_types[i]->type().id(), cudf::type_id::UINT8);
+    EXPECT_EQ(got.source_type_counts[i], (std::array<cudf::size_type, 15>{}));
   }
 
   auto const none = expns::extract_typed_variant_fields(
-    make_xyz_three_row_variant(), std::vector<std::string_view>{}, {}, {}, stream);
+    make_xyz_three_row_variant(), std::vector<std::string_view>{}, {}, options, stream);
   EXPECT_EQ(none.columns->num_columns(), 0);
   EXPECT_TRUE(none.status_counts.empty());
+  EXPECT_TRUE(none.source_types.empty());
+  EXPECT_TRUE(none.source_type_counts.empty());
+}
+
+TEST_F(ExtractTypedVariantFieldsTest, SourceTypesOfEveryStoredType)
+{
+  using lt                       = expns::variant_logical_type;
+  using pt                       = variant_primitive_type;
+  constexpr uint8_t none         = expns::variant_no_source_type;
+  constexpr auto ST_SUCCESS      = static_cast<uint8_t>(op_status::SUCCESS);
+  constexpr auto ST_ROW_NULL     = static_cast<uint8_t>(op_status::ROW_NULL);
+  constexpr auto ST_MISSING      = static_cast<uint8_t>(op_status::MISSING_PATH);
+  constexpr auto ST_VARIANT_NULL = static_cast<uint8_t>(op_status::VARIANT_NULL);
+  constexpr auto ST_MISMATCH     = static_cast<uint8_t>(op_status::TYPE_MISMATCH);
+  constexpr auto ST_MALFORMED    = static_cast<uint8_t>(op_status::MALFORMED_VARIANT);
+  auto const id                  = [](lt type) { return static_cast<uint8_t>(type); };
+
+  // Field "a" (id 0) holds each leaf; "o" (id 3) holds {x: leaf} for the nested path
+  std::vector<std::pair<std::vector<uint8_t>, lt>> const leaves{
+    {enc_object({{5, enc_int8(1)}}), lt::OBJECT},
+    {enc_array({enc_int8(1)}), lt::ARRAY},
+    {enc_bool(true), lt::BOOLEAN},
+    {enc_bool(false), lt::BOOLEAN},
+    {enc_int8(-3), lt::LONG_VALUE},
+    {enc_int16(300), lt::LONG_VALUE},
+    {enc_int32(70000), lt::LONG_VALUE},
+    {enc_int64(int64_t{1} << 40), lt::LONG_VALUE},
+    {enc_short_string("hi"), lt::STRING},
+    {enc_long_string("long"), lt::STRING},
+    {enc_float64(2.5), lt::DOUBLE_VALUE},
+    {enc_decimal4(12345, 2), lt::DECIMAL},
+    {enc_decimal8(-987654321, 4), lt::DECIMAL},
+    {enc_decimal16(__int128_t{1} << 100, 10), lt::DECIMAL},
+    {enc_fixed(pt::DATE, 19000, 4), lt::DATE},
+    {enc_fixed(pt::TIMESTAMP_MICROS, 1, 8), lt::TIMESTAMP},
+    {enc_fixed(pt::TIMESTAMP_NANOS, 1, 8), lt::TIMESTAMP},
+    {enc_fixed(pt::TIMESTAMP_NTZ_MICROS, 1, 8), lt::TIMESTAMP_NTZ},
+    {enc_fixed(pt::TIMESTAMP_NTZ_NANOS, 1, 8), lt::TIMESTAMP_NTZ},
+    {enc_float32(1.5f), lt::FLOAT_VALUE},
+    {enc_binary(3), lt::BINARY},
+    {enc_uuid(), lt::UUID},
+    {enc_fixed(pt::TIME_NTZ_MICROS, 1, 8), lt::TIME_NTZ},
+  };
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (auto const& [leaf, type] : leaves) {
+    val_rows.push_back(enc_object({{0, leaf}, {3, enc_object({{5, leaf}})}}));
+  }
+  auto const num_leaves = val_rows.size();
+  val_rows.push_back(enc_object({{0, enc_null()}, {3, enc_object({{5, enc_null()}})}}));
+  val_rows.push_back(enc_object({{2, enc_int8(1)}}));  // a and o missing
+  val_rows.push_back({});                              // null row
+  val_rows.push_back(
+    enc_object({{0, enc_primitive(25)}, {3, enc_int8(1)}}));  // a of an unknown type ID; o.x
+                                                              // through a primitive
+  std::vector<bool> valid(val_rows.size(), true);
+  valid[num_leaves + 2] = false;
+  auto const col        = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows, valid);
+
+  // a as BIGINT, a as STRING, o.x as BIGINT, o.x as DOUBLE
+  std::vector<std::string_view> const paths{"a", "$.a", "o.x", "$.o.x"};
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::STRING},
+                                           cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::FLOAT64}};
+  std::vector<bool> const any_width{true, false, true, false};
+  auto const stream = cudf::test::get_default_stream();
+  expns::extract_variant_fields_options options;
+  options.any_width_integer   = any_width;
+  options.return_statuses     = true;
+  options.return_source_types = true;
+  auto const got = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+
+  // The rows past the leaves: a Variant null, a missing path, a null row, an unknown type ID (a)
+  // and a path step through a primitive (o.x)
+  auto const expect_path = [&](std::size_t path, auto succeeds, std::array<uint8_t, 4> tail) {
+    SCOPED_TRACE("path " + std::to_string(path));
+    std::vector<uint8_t> expected_status;
+    std::vector<uint8_t> expected_source;
+    std::vector<cudf::size_type> expected_counts(expns::num_variant_logical_types, 0);
+    for (auto const& [leaf, type] : leaves) {
+      bool const ok = succeeds(type);
+      expected_status.push_back(ok ? ST_SUCCESS : ST_MISMATCH);
+      expected_source.push_back(ok ? none : id(type));
+      if (!ok) { ++expected_counts[id(type)]; }
+    }
+    expected_status.insert(expected_status.end(), tail.begin(), tail.end());
+    expected_source.insert(expected_source.end(), tail.size(), none);
+    auto const status = cudf::test::to_host<uint8_t>(*got.statuses[path]).first;
+    auto const source = cudf::test::to_host<uint8_t>(*got.source_types[path]).first;
+    EXPECT_EQ(std::vector<uint8_t>(status.begin(), status.end()), expected_status);
+    EXPECT_EQ(std::vector<uint8_t>(source.begin(), source.end()), expected_source);
+    EXPECT_EQ(std::vector<cudf::size_type>(got.source_type_counts[path].begin(),
+                                           got.source_type_counts[path].end()),
+              expected_counts);
+    EXPECT_EQ(got.status_counts[path][ST_MISMATCH],
+              std::accumulate(expected_counts.begin(), expected_counts.end(), 0));
+  };
+  auto const is_long   = [](lt type) { return type == lt::LONG_VALUE; };
+  auto const is_string = [](lt type) { return type == lt::STRING; };
+  auto const is_double = [](lt type) { return type == lt::DOUBLE_VALUE; };
+  expect_path(0, is_long, {ST_VARIANT_NULL, ST_MISSING, ST_ROW_NULL, ST_MALFORMED});
+  expect_path(1, is_string, {ST_VARIANT_NULL, ST_MISSING, ST_ROW_NULL, ST_MALFORMED});
+  expect_path(2, is_long, {ST_VARIANT_NULL, ST_MISSING, ST_ROW_NULL, ST_MISSING});
+  expect_path(3, is_double, {ST_VARIANT_NULL, ST_MISSING, ST_ROW_NULL, ST_MISSING});
+
+  // Asking for source types changes nothing else, and without them none come back
+  options.return_source_types = false;
+  auto const plain = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  EXPECT_TRUE(plain.source_types.empty());
+  EXPECT_TRUE(plain.source_type_counts.empty());
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got.columns->get_column(static_cast<cudf::size_type>(i)),
+                                   plain.columns->get_column(static_cast<cudf::size_type>(i)));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got.statuses[i], *plain.statuses[i]);
+    EXPECT_EQ(got.status_counts[i], plain.status_counts[i]);
+  }
 }
 
 TEST_F(ExtractTypedVariantFieldsTest, RejectsInvalidArguments)
