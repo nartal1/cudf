@@ -88,4 +88,9 @@ enum class variant_logical_type : uint8_t {
   TIME_NTZ      = 14,
 };
 
+/**
+ * @brief The number of `variant_logical_type` values, which are numbered from 0 without gaps.
+ */
+constexpr int num_variant_logical_types = static_cast<int>(variant_logical_type::TIME_NTZ) + 1;
+
 }  // namespace cudf::io::parquet::experimental

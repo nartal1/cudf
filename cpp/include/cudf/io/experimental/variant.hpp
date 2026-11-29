@@ -272,7 +272,19 @@ struct extract_variant_fields_options {
   uint64_t unknown_type_mask{0};
   /// Whether to return each path's per-row final status
   bool return_statuses{false};
+  /**
+   * @brief Whether to return, for each path, the stored type of the rows that did not decode
+   * because their value has another type: a per-row column and per-type counts (see
+   * `extracted_variant_fields::source_types`)
+   */
+  bool return_source_types{false};
 };
+
+/**
+ * @brief The `extracted_variant_fields::source_types` value of a row whose status is not
+ * `variant_operation_status::TYPE_MISMATCH`.
+ */
+constexpr uint8_t variant_no_source_type = 255;
 
 /**
  * @brief Result of `extract_typed_variant_fields`.
@@ -291,6 +303,23 @@ struct extracted_variant_fields {
    * count minus its `SUCCESS` count
    */
   std::vector<std::array<size_type, num_variant_operation_statuses>> status_counts;
+  /**
+   * @brief One non-nullable `UINT8` column per path when
+   * `extract_variant_fields_options::return_source_types` is set, else empty.
+   *
+   * A row whose final status is `variant_operation_status::TYPE_MISMATCH` holds the
+   * `variant_logical_type` of the value stored at the path, as `get_variant_type_id` gives it for
+   * that value (every integer width is `LONG_VALUE`, every decimal width `DECIMAL`, both string
+   * encodings `STRING`). Every other row holds `variant_no_source_type`.
+   */
+  std::vector<std::unique_ptr<column>> source_types;
+  /**
+   * @brief For each path, when `extract_variant_fields_options::return_source_types` is set, the
+   * number of `TYPE_MISMATCH` rows of each stored type, indexed by the `variant_logical_type`
+   * value; else empty. They sum to the path's `TYPE_MISMATCH` count, and come back with the
+   * status counts, with no further synchronization
+   */
+  std::vector<std::array<size_type, num_variant_logical_types>> source_type_counts;
 };
 
 /**
@@ -304,6 +333,11 @@ struct extracted_variant_fields {
  * once, and strings are copied straight from the VARIANT values into the output. The per-path
  * status counts and null counts come back with a single synchronization.
  *
+ * With `options.return_source_types`, the same pass also records the stored type of every
+ * `TYPE_MISMATCH` row and counts those rows by stored type, so that a caller can decode them as
+ * their own type and convert them, without another pass over the VARIANT values to learn which
+ * types are there. The counts come back with the status counts.
+ *
  * Temporary memory grows as 9 bytes per (path, row) pair (8 when statuses are returned), alongside
  * the outputs.
  *
@@ -313,9 +347,11 @@ struct extracted_variant_fields {
  * @param desired_types Target type of each path's output column; parallels `paths` (see
  *                      `cast_variant` for the supported types)
  * @param options Per-path integer decoding, the unknown type IDs, and whether to return statuses
+ *                and source types
  * @param stream CUDA stream
  * @param mr Memory resources used for the returned columns and temporary allocations
- * @return The typed columns, optional statuses and the status counts of every path
+ * @return The typed columns, optional statuses, the status counts of every path, and optional
+ *         source types and their counts
  *
  * @throws std::invalid_argument if any path is empty or malformed, if `paths` and `desired_types`
  *         differ in size, if a desired type is unsupported, or if `options.any_width_integer` is
