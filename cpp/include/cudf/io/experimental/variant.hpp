@@ -268,7 +268,8 @@ struct extract_variant_fields_options {
    * another type as Spark's `try_variant_get` does: Spark casts the stored value, typed as
    * `BIGINT` (every integer width), `DOUBLE`, `FLOAT`, `DECIMAL(p, s)` of the value, `BOOLEAN` and
    * so on, to the target with `Cast(..., EvalMode.TRY)`. The flagged path's desired type must be
-   * `BOOL8`, `INT8`, `INT16`, `INT32`, `INT64`, `FLOAT32`, `FLOAT64` or `STRING`.
+   * `BOOL8`, `INT8`, `INT16`, `INT32`, `INT64`, `FLOAT32`, `FLOAT64` or `STRING`, or a decimal
+   * type whose `spark_decimal_precisions` entry is set.
    *
    * Converted natively (see `extract_typed_variant_fields` for the statuses):
    * - to `BOOL8`: integers, `DOUBLE`, `FLOAT` and decimals, true when not zero (NaN is true);
@@ -288,12 +289,29 @@ struct extract_variant_fields_options {
    * - to `STRING`: booleans (`true`, `false`), integers (`Long.toString`), decimals as Spark's
    *   cast prints them in `try_variant_get` (the plain digits of the value with its trailing
    *   fractional zeros dropped, never in scientific notation: `0.0000001`, `100`, `1.5`), and
-   *   UUIDs in their canonical lowercase 8-4-4-4-12 form.
+   *   UUIDs in their canonical lowercase 8-4-4-4-12 form;
+   * - to a Spark decimal target (`spark_decimal_precisions`): integers and booleans (1 or 0),
+   *   exactly, or `OVERFLOW` when the value needs more digits than the target's precision.
    *
-   * Other stored types, decimals outside the ranges above, `DOUBLE` and `FLOAT` to `STRING`, and
-   * dates and timestamps are not converted and keep `TYPE_MISMATCH`.
+   * Other stored types, decimals outside the ranges above, `DOUBLE` and `FLOAT` to `STRING` and to
+   * decimals, and dates and timestamps are not converted and keep `TYPE_MISMATCH`.
    */
   std::vector<bool> spark_try_cast{};
+  /**
+   * @brief Empty, or one precision per path. A nonzero precision `p` makes a path whose desired
+   * type is `DECIMAL32`, `DECIMAL64` or `DECIMAL128` with scale `-s` decode as Spark's
+   * `try_variant_get(v, path, 'decimal(p, s)')` does; `0` keeps the `cast_variant` decoding,
+   * which truncates. `p` must be at most the type's digits (9, 18 or 38), and `s` at least 0 and
+   * at most `p`; a nonzero entry for any other type is invalid.
+   *
+   * A stored decimal of any width is read as Spark reads it (`VariantUtil.checkDecimal`: at most
+   * 9, 18 or 38 digits and a scale no larger, for the 4, 8 and 16 byte widths; else
+   * `MALFORMED_VARIANT`, since Spark fails the query), rescaled to scale `s` rounding half away
+   * from zero (`ROUND_HALF_UP`), and is `OVERFLOW` (null, as Spark's TRY cast gives) when the
+   * result needs more than `p` digits. A value of another type is `TYPE_MISMATCH`, unless the
+   * path is also flagged in `spark_try_cast` and it is an integer or a boolean.
+   */
+  std::vector<int32_t> spark_decimal_precisions{};
   /**
    * @brief Primitive type IDs (`variant_primitive_type` values, or any other 6-bit ID) that a
    * path may not step through. Bit `i` set means a path step, that is any step but the last,
@@ -378,6 +396,14 @@ struct extracted_variant_fields {
  *   `options.return_source_types` its stored type is reported as for any `TYPE_MISMATCH` row.
  * Every other status is as without the flag. `INVALID_CONVERSION` is not produced.
  *
+ * A decimal path with a `options.spark_decimal_precisions` entry is decoded as Spark's
+ * `try_variant_get` with that decimal type: a stored decimal is `SUCCESS` (rescaled half up),
+ * `OVERFLOW` (more digits than the precision; Spark's TRY cast gives null) or `MALFORMED_VARIANT`
+ * (a truncated payload, or a decimal Spark rejects when it reads it); with `spark_try_cast`, an
+ * integer or a boolean is `SUCCESS` or `OVERFLOW` the same way; any other stored type is
+ * `TYPE_MISMATCH`. A missing path, a Variant null and a null row have the same statuses as for
+ * every other target.
+ *
  * With `options.return_source_types`, the same pass also records the stored type of every
  * `TYPE_MISMATCH` row and counts those rows by stored type, so that a caller can decode them as
  * their own type and convert them, without another pass over the VARIANT values to learn which
@@ -401,8 +427,9 @@ struct extracted_variant_fields {
  * @throws std::invalid_argument if any path is empty or malformed, if `paths` and `desired_types`
  *         differ in size, if a desired type is unsupported, if `options.any_width_integer` is
  *         neither empty nor one flag per path or sets a flag for a type that is not a signed
- *         integer, or if `options.spark_try_cast` is neither empty nor one flag per path or sets
- *         a flag for a type it does not convert to
+ *         integer, if `options.spark_try_cast` is neither empty nor one flag per path or sets
+ *         a flag for a type it does not convert to, or if `options.spark_decimal_precisions` is
+ *         neither empty nor one entry per path or holds an invalid precision for its type
  * @throws std::overflow_error if a string path's total bytes exceed the `size_type` limit
  */
 [[nodiscard]] extracted_variant_fields extract_typed_variant_fields(

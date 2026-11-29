@@ -3787,6 +3787,167 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   @Test
+  void typedMultiFieldSparkDecimal() {
+    // Expected values follow CPU Spark 4.1.1's try_variant_get(v, '$', 'decimal(p,s)') (see the
+    // SparkDecimalTest gtests): HALF_UP rescaling, null (OVERFLOW) past the precision
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    BigInteger nines38 = BigInteger.TEN.pow(38).subtract(BigInteger.ONE);
+    List<List<Byte>> leaves = Arrays.asList(
+        VariantEncoder.decimal4(15, 1),
+        VariantEncoder.decimal4(-25, 1),
+        VariantEncoder.decimal8(999999999995L, 3),
+        VariantEncoder.decimal16(nines38, 38),
+        VariantEncoder.int64(Long.MAX_VALUE),
+        VariantEncoder.int8(-7),
+        VariantEncoder.bool(true),
+        VariantEncoder.float64(1.5),
+        VariantEncoder.string("12"),
+        VariantEncoder.decimal4(1000000000, 0),
+        VariantEncoder.decimal16(BigInteger.TEN.pow(37), 0));
+    List<StructData> rows = new ArrayList<>();
+    for (List<Byte> leaf : leaves) {
+      rows.add(variant(encoder.metadata(), encoder.object(fields(field("a", leaf)))));
+    }
+    rows.add(null);
+    rows.add(variant(encoder.metadata(),
+        encoder.object(fields(field("b", VariantEncoder.int8(1))))));
+    String[] paths = {"a", "a", "a", "a", "a", "a"};
+    DType dec128 = DType.create(DType.DTypeEnum.DECIMAL128, 0);
+    DType[] types = {
+        DType.create(DType.DTypeEnum.DECIMAL32, 0),
+        DType.create(DType.DTypeEnum.DECIMAL64, -2),
+        dec128,
+        DType.create(DType.DTypeEnum.DECIMAL128, -38),
+        dec128,
+        DType.create(DType.DTypeEnum.DECIMAL64, -2)};
+    // decimal(1, 0), decimal(12, 2), decimal(19, 0), decimal(38, 38), decimal(19, 0) without the
+    // TRY cast, and a decimal path decoded as before
+    int[] precisions = {1, 12, 19, 38, 19, 0};
+    boolean[] tryCast = {true, true, true, true, false, false};
+    VariantOperationStatus ok = VariantOperationStatus.SUCCESS;
+    VariantOperationStatus ovf = VariantOperationStatus.OVERFLOW;
+    VariantOperationStatus tm = VariantOperationStatus.TYPE_MISMATCH;
+    VariantOperationStatus bad = VariantOperationStatus.MALFORMED_VARIANT;
+    VariantOperationStatus rowNull = VariantOperationStatus.ROW_NULL;
+    VariantOperationStatus missing = VariantOperationStatus.MISSING_PATH;
+    int none = VariantOperationResult.NO_SOURCE_TYPE;
+    int dbl = VariantLogicalType.DOUBLE_VALUE.getNativeId();
+    int str = VariantLogicalType.STRING.getNativeId();
+    int lng = VariantLogicalType.LONG_VALUE.getNativeId();
+    int bln = VariantLogicalType.BOOLEAN.getNativeId();
+    String[][] values = {
+        {"2", "-3", null, "1", null, "-7", "1", null, null, null, null, null, null},
+        {"1.50", "-2.50", "1000000000.00", "1.00", null, "-7.00", "1.00", null, null, null, null,
+            null, null},
+        {"2", "-3", "1000000000", "1", "9223372036854775807", "-7", "1", null, null, null, null,
+            null, null},
+        {null, null, null, "0." + nines38.toString(), null, null, null, null, null, null, null,
+            null, null},
+        {"2", "-3", "1000000000", "1", null, null, null, null, null, null, null, null, null}};
+    VariantOperationStatus[][] expectedStatus = {
+        {ok, ok, ovf, ok, ovf, ok, ok, tm, tm, bad, ovf, rowNull, missing},
+        {ok, ok, ok, ok, ovf, ok, ok, tm, tm, bad, ovf, rowNull, missing},
+        {ok, ok, ok, ok, ok, ok, ok, tm, tm, bad, ovf, rowNull, missing},
+        {ovf, ovf, ovf, ok, ovf, ovf, ovf, tm, tm, bad, ovf, rowNull, missing},
+        {ok, ok, ok, ok, tm, tm, tm, tm, tm, bad, ovf, rowNull, missing}};
+    int[][] sources = {
+        {none, none, none, none, none, none, none, dbl, str, none, none, none, none},
+        {none, none, none, none, none, none, none, dbl, str, none, none, none, none},
+        {none, none, none, none, none, none, none, dbl, str, none, none, none, none},
+        {none, none, none, none, none, none, none, dbl, str, none, none, none, none},
+        {none, none, none, none, lng, lng, bln, dbl, str, none, none, none, none}};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, rows.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> got = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, null, tryCast, precisions, 0, true, true));
+         CloseableArray<VariantOperationResult> bare = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(
+                 variant, paths, types, null, tryCast, precisions, 0, false, false));
+         CloseableArray<VariantOperationResult> old = CloseableArray.wrap(
+             VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0, true))) {
+      for (int p = 0; p < values.length; p++) {
+        String name = "a as " + types[p] + " of precision " + precisions[p];
+        VariantOperationResult result = got.get(p);
+        assertEquals(types[p], result.getValue().getType(), name);
+        try (HostColumnVector host = result.getValue().copyToHost()) {
+          for (int row = 0; row < values[p].length; row++) {
+            if (values[p][row] == null) {
+              assertTrue(host.isNull(row), name + " row " + row);
+            } else {
+              assertFalse(host.isNull(row), name + " row " + row);
+              assertEquals(new java.math.BigDecimal(values[p][row]), host.getBigDecimal(row),
+                  name + " row " + row);
+            }
+          }
+        }
+        try (ColumnVector expected = statuses(expectedStatus[p])) {
+          assertStatusColumnsAreEqual(expected, result.getStatus());
+          assertArrayEquals(VariantUtils.countVariantStatuses(expected),
+              result.getStatusCounts(), name);
+        }
+        assertArrayEquals(sources[p], unsignedBytes(result.getSourceTypes()), name);
+        long[] typeCounts = new long[VariantLogicalType.values().length];
+        for (int source : sources[p]) {
+          if (source != none) {
+            typeCounts[source]++;
+          }
+        }
+        assertArrayEquals(typeCounts, result.getSourceTypeCounts(), name);
+        assertColumnsAreEqual(result.getValue(), bare.get(p).getValue(), name);
+        assertArrayEquals(result.getStatusCounts(), bare.get(p).getStatusCounts(), name);
+      }
+      // Without a precision the path decodes as the overloads without one do (truncating)
+      int last = paths.length - 1;
+      assertColumnsAreEqual(old.get(last).getValue(), got.get(last).getValue());
+      assertStatusColumnsAreEqual(old.get(last).getStatus(), got.get(last).getStatus());
+    }
+  }
+
+  @Test
+  void typedMultiFieldSparkDecimalArguments() {
+    String[] paths = {"x", "y"};
+    DType dec64 = DType.create(DType.DTypeEnum.DECIMAL64, -2);
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      // Not one per path, a non-decimal type, more digits than the type holds, a negative Spark
+      // scale, a scale above the precision
+      for (Object[] bad : new Object[][] {
+          {new DType[] {DType.INT32, dec64}, new int[] {10}},
+          {new DType[] {DType.INT32, dec64}, new int[] {10, 10}},
+          {new DType[] {DType.create(DType.DTypeEnum.DECIMAL32, 0), dec64}, new int[] {10, 0}},
+          {new DType[] {DType.create(DType.DTypeEnum.DECIMAL128, 0), dec64}, new int[] {39, 0}},
+          {new DType[] {DType.create(DType.DTypeEnum.DECIMAL128, 0), dec64}, new int[] {-1, 0}},
+          {new DType[] {DType.create(DType.DTypeEnum.DECIMAL64, 1), dec64}, new int[] {10, 0}},
+          {new DType[] {DType.create(DType.DTypeEnum.DECIMAL64, -11), dec64}, new int[] {10, 0}}}) {
+        assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+            variant, paths, (DType[]) bad[0], null, null, (int[]) bad[1], 0, true, false));
+      }
+      // A TRY cast flag on a decimal path needs a precision
+      assertThrows(IllegalArgumentException.class, () -> VariantUtils.extractTypedVariantFields(
+          variant, paths, new DType[] {dec64, dec64}, null, new boolean[] {false, true},
+          new int[] {10, 0}, 0, true, false));
+      // Zero precisions, or none, decode as the overloads without them
+      DType[] types = {DType.INT32, dec64};
+      try (CloseableArray<VariantOperationResult> zeros = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(
+                   variant, paths, types, null, null, new int[] {0, 0}, 0, true, false));
+           CloseableArray<VariantOperationResult> old = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0, true));
+           CloseableArray<VariantOperationResult> valid = CloseableArray.wrap(
+               VariantUtils.extractTypedVariantFields(variant, paths,
+                   new DType[] {DType.create(DType.DTypeEnum.DECIMAL32, -9),
+                       DType.create(DType.DTypeEnum.DECIMAL128, -38)},
+                   null, new boolean[] {true, true}, new int[] {9, 38}, 0, true, true))) {
+        for (int i = 0; i < paths.length; i++) {
+          assertColumnsAreEqual(old.get(i).getValue(), zeros.get(i).getValue());
+          assertStatusColumnsAreEqual(old.get(i).getStatus(), zeros.get(i).getStatus());
+        }
+        assertEquals(2, valid.size());
+      }
+    }
+  }
+
+  @Test
   void typedMultiFieldEmptyInputsAndArguments() {
     String[] paths = {"x", "y"};
     DType[] types = {DType.INT32, DType.STRING};

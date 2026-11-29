@@ -950,6 +950,7 @@ constexpr int variant_decimal_max_scale = 38;
 // The largest power of ten each representation holds; no value fits past it.
 constexpr int max_int128_pow10 = cuda::std::numeric_limits<__int128_t>::digits10;
 constexpr int max_int64_pow10  = cuda::std::numeric_limits<int64_t>::digits10;
+constexpr int max_int32_pow10  = cuda::std::numeric_limits<int32_t>::digits10;
 
 // Multiply `value` by 10^exp, or return nullopt if the result does not fit in `__int128_t`.
 __device__ cuda::std::optional<__int128_t> constexpr multiply_pow10(__int128_t value, int64_t exp)
@@ -2447,6 +2448,9 @@ struct path_decode_target {
   decode_kind kind;
   int32_t scale;  // The decimal scale; unused otherwise
   bool try_cast;  // Whether a value stored as another type is converted as Spark's TRY cast does
+  // The precision of a decimal path decoded as Spark's decimal of that precision and scale
+  // `-scale`, or 0
+  uint8_t precision;
 };
 
 // Per-path counters the fused decode accumulates: one per status, then the string bytes, then,
@@ -2948,6 +2952,152 @@ __device__ op_status try_cast_fixed_width_row(path_decode_target const& target,
   return status.value_or(op_status::TYPE_MISMATCH);
 }
 
+// 10^0 to 10^19, in constant memory: a table local to a function would be built on the stack at
+// every call
+__constant__ uint64_t pow10_u64_table[20] = {1ULL,
+                                             10ULL,
+                                             100ULL,
+                                             1'000ULL,
+                                             10'000ULL,
+                                             100'000ULL,
+                                             1'000'000ULL,
+                                             10'000'000ULL,
+                                             100'000'000ULL,
+                                             1'000'000'000ULL,
+                                             10'000'000'000ULL,
+                                             100'000'000'000ULL,
+                                             1'000'000'000'000ULL,
+                                             10'000'000'000'000ULL,
+                                             100'000'000'000'000ULL,
+                                             1'000'000'000'000'000ULL,
+                                             10'000'000'000'000'000ULL,
+                                             100'000'000'000'000'000ULL,
+                                             1'000'000'000'000'000'000ULL,
+                                             10'000'000'000'000'000'000ULL};
+
+// 10^exp in 64 bits, for `exp` in [0, 19]
+__device__ uint64_t pow10_u64(int exp) { return pow10_u64_table[exp]; }
+
+// 10^exp for `exp` in [0, 38], with at most one 64-bit product
+__device__ unsigned __int128 pow10_u128(int exp)
+{
+  constexpr int max_u64_exp = 19;
+  if (exp <= max_u64_exp) { return pow10_u64(exp); }
+  return static_cast<unsigned __int128>(pow10_u64(max_u64_exp)) * pow10_u64(exp - max_u64_exp);
+}
+
+/**
+ * @brief Spark's `Decimal.changePrecision(precision, target_scale, ROUND_HALF_UP)` of the decimal
+ * `unscaled * 10^-scale`, with `|unscaled| < 10^38` and `scale` in [0, 38]: the unscaled value at
+ * `target_scale` (in [0, `precision`]), rounded half away from zero, or nullopt when it has more
+ * than `precision` digits, where Spark's TRY cast gives null.
+ *
+ * Whether the result fits is decided by comparing the source with a power of ten before the result
+ * is computed, so nothing overflows, and the result is a single multiplication or division by a
+ * power of ten: in 64 bits whenever the operands fit (always for a 4 or 8 byte decimal or an
+ * integer), since 128-bit division is a slow software sequence.
+ */
+__device__ cuda::std::optional<__int128_t> spark_rescale_decimal(__int128_t unscaled,
+                                                                 int scale,
+                                                                 int precision,
+                                                                 int target_scale)
+{
+  constexpr int max_digits = 38;
+  auto const mag           = magnitude(unscaled);
+  unsigned __int128 result = 0;
+  if (target_scale >= scale) {
+    int const up = target_scale - scale;
+    // `mag * 10^up < 10^precision` exactly when `mag < 10^(precision - up)`, and every `mag` is
+    // below 10^38
+    int const room = precision - up;
+    if (mag != 0) {
+      if (room <= 0 || (room < max_digits && mag >= pow10_u128(room))) {
+        return cuda::std::nullopt;
+      }
+      // The product is below 10^precision
+      result = precision <= max_int64_pow10
+                 ? static_cast<unsigned __int128>(static_cast<uint64_t>(mag) * pow10_u64(up))
+                 : mag * pow10_u128(up);
+    }
+  } else {
+    int const down = scale - target_scale;
+    // Rounding half up truncates `mag + 10^down / 2`, which is below 1.5 * 10^38 < 2^127
+    auto const biased = mag + 5 * pow10_u128(down - 1);
+    // `biased / 10^down < 10^precision` exactly when `biased < 10^(precision + down)`, which holds
+    // for every `biased` once that power is past 10^38
+    if (precision + down <= max_digits && biased >= pow10_u128(precision + down)) {
+      return cuda::std::nullopt;
+    }
+    // A `biased` of 64 bits is at least 5 * 10^(down - 1), so `down` is at most 19 there
+    result = biased <= cuda::std::numeric_limits<uint64_t>::max()
+               ? static_cast<unsigned __int128>(static_cast<uint64_t>(biased) / pow10_u64(down))
+               : biased / pow10_u128(down);
+  }
+  auto const value = static_cast<__int128_t>(result);
+  return unscaled < 0 ? -value : value;
+}
+
+/**
+ * @brief Decodes the located value of a decimal path with a Spark precision as Spark's
+ * `try_variant_get` with that decimal type does: Spark reads a stored decimal (failing on one that
+ * `VariantUtil.checkDecimal` rejects) and, with the path's `try_cast` flag, an integer (as BIGINT)
+ * or a boolean, and casts it with a TRY cast (`Decimal.changePrecision` with `ROUND_HALF_UP`, null
+ * on overflow). Writes the output element and returns `SUCCESS`, `OVERFLOW`, `MALFORMED_VARIANT`
+ * for such a value that Spark cannot read (a truncated payload, or a decimal with too many digits
+ * or too large a scale), or for any other value the status `cast_variant` gives it.
+ */
+template <typename Rep>
+__device__ op_status spark_decimal_row(path_decode_target const& target,
+                                       device_span<uint8_t const> val,
+                                       size_type row)
+{
+  using kind      = try_cast_source::kind;
+  auto* const out = static_cast<Rep*>(target.data);
+  out[row]        = Rep{};
+  auto const src  = decode_try_cast_source(val);
+  __int128_t unscaled{};
+  int scale = 0;
+  switch (src.type) {
+    case kind::DECIMAL:
+      unscaled = src.unscaled;
+      scale    = src.scale;
+      break;
+    case kind::LONG:
+      if (!target.try_cast) { return op_status::TYPE_MISMATCH; }
+      unscaled = src.long_value;
+      break;
+    case kind::BOOLEAN:
+      if (!target.try_cast) { return op_status::TYPE_MISMATCH; }
+      unscaled = src.boolean ? 1 : 0;
+      break;
+    case kind::MALFORMED: {
+      // A primitive of a type that would be converted; other truncated values were not read
+      auto const ptype     = static_cast<primitive_type>(variant_value_header(val[0]));
+      bool const converted = variant_decimal_unscaled_width(ptype) != 0 ||
+                             (target.try_cast && is_integer_primitive_type(ptype));
+      return converted ? op_status::MALFORMED_VARIANT : op_status::TYPE_MISMATCH;
+    }
+    // Not a decimal, so `cast_variant` reads only the header
+    default: return decode_decimal<Rep>(val, target.scale).second;
+  }
+  auto const rescaled = spark_rescale_decimal(unscaled, scale, target.precision, -target.scale);
+  if (!rescaled.has_value()) { return op_status::OVERFLOW; }
+  out[row] = static_cast<Rep>(*rescaled);
+  return op_status::SUCCESS;
+}
+
+// Decodes the located value of a row of a decimal path with a Spark precision
+__device__ op_status spark_decimal_located_row(path_decode_target const& target,
+                                               device_span<uint8_t const> val,
+                                               size_type row)
+{
+  switch (target.kind) {
+    case decode_kind::DECIMAL32: return spark_decimal_row<int32_t>(target, val, row);
+    case decode_kind::DECIMAL64: return spark_decimal_row<int64_t>(target, val, row);
+    default: return spark_decimal_row<__int128_t>(target, val, row);
+  }
+}
+
 // The number of decimal digits of `value`, at least 1
 __device__ int decimal_digits(unsigned __int128 value)
 {
@@ -3081,11 +3231,14 @@ __device__ cuda::std::pair<op_status, size_type> try_cast_to_string(device_span<
  * of its value within the row's value, so that the copy skips it and
  * `write_formatted_strings_kernel` writes it; slot `layout.formatted_strings` counts them.
  *
+ * With `SparkDecimal` (which needs `TryCast`), a decimal path with a `precision` decodes every
+ * located row as Spark's decimal of that precision (`spark_decimal_row`).
+ *
  * With `SourceTypes`, each row of `d_source_types[path]` is set to the `variant_logical_type` of
  * the located value when the final status is `TYPE_MISMATCH`, else to `variant_no_source_type`,
  * and slot `layout.source_types + t` counts the `TYPE_MISMATCH` rows of stored type `t`.
  */
-template <bool SourceTypes, bool TryCast>
+template <bool SourceTypes, bool TryCast, bool SparkDecimal = false>
 CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
   cudf::lists_column_device_view values,
   device_span<path_decode_target const> targets,
@@ -3166,6 +3319,8 @@ CUDF_KERNEL __launch_bounds__(block_size) void decode_located_values_kernel(
                 }
               }
             }
+          } else if (SparkDecimal && target.precision != 0) {
+            st = spark_decimal_located_row(target, val, r);
           } else {
             st = decode_located_row(target, val, r);
             if constexpr (TryCast) {
@@ -3723,19 +3878,42 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
   CUDF_EXPECTS(options.spark_try_cast.empty() || options.spark_try_cast.size() == paths.size(),
                "Spark TRY cast flags must be empty or one per path",
                std::invalid_argument);
+  CUDF_EXPECTS(options.spark_decimal_precisions.empty() ||
+                 options.spark_decimal_precisions.size() == paths.size(),
+               "Spark decimal precisions must be empty or one per path",
+               std::invalid_argument);
 
   auto const num_paths = static_cast<size_type>(paths.size());
   auto const num_rows  = variant_column.size();
 
   std::vector<decode_kind> kinds(num_paths);
   std::vector<bool> try_cast(num_paths, false);
+  std::vector<uint8_t> precisions(num_paths, 0);
   for (size_type path_idx = 0; path_idx < num_paths; ++path_idx) {
-    kinds[path_idx] =
-      decode_kind_of(desired_types[path_idx],
-                     !options.any_width_integer.empty() && options.any_width_integer[path_idx]);
+    auto const type = desired_types[path_idx];
+    kinds[path_idx] = decode_kind_of(
+      type, !options.any_width_integer.empty() && options.any_width_integer[path_idx]);
     try_cast[path_idx] = !options.spark_try_cast.empty() && options.spark_try_cast[path_idx];
+    auto const precision =
+      options.spark_decimal_precisions.empty() ? 0 : options.spark_decimal_precisions[path_idx];
+    if (precision != 0) {
+      auto const max_precision = type.id() == type_id::DECIMAL32    ? max_int32_pow10
+                                 : type.id() == type_id::DECIMAL64  ? max_int64_pow10
+                                 : type.id() == type_id::DECIMAL128 ? max_int128_pow10
+                                                                    : 0;
+      CUDF_EXPECTS(
+        max_precision != 0,
+        "a Spark decimal precision needs a decimal type, found " + cudf::type_to_name(type),
+        std::invalid_argument);
+      CUDF_EXPECTS(precision >= 1 && precision <= max_precision && type.scale() <= 0 &&
+                     -type.scale() <= precision,
+                   "invalid Spark decimal precision " + std::to_string(precision) + " for " +
+                     cudf::type_to_name(type) + " of scale " + std::to_string(type.scale()),
+                   std::invalid_argument);
+      precisions[path_idx] = static_cast<uint8_t>(precision);
+    }
     if (try_cast[path_idx]) {
-      switch (desired_types[path_idx].id()) {
+      switch (type.id()) {
         case type_id::BOOL8:
         case type_id::INT8:
         case type_id::INT16:
@@ -3744,14 +3922,23 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
         case type_id::FLOAT32:
         case type_id::FLOAT64:
         case type_id::STRING: break;
+        case type_id::DECIMAL32:
+        case type_id::DECIMAL64:
+        case type_id::DECIMAL128:
+          if (precision != 0) { break; }
+          [[fallthrough]];
         default:
-          CUDF_FAIL("Spark TRY cast flags need a BOOL8, integer, float or STRING type, found " +
-                      cudf::type_to_name(desired_types[path_idx]),
-                    std::invalid_argument);
+          CUDF_FAIL(
+            "Spark TRY cast flags need a BOOL8, integer, float or STRING type, or a decimal type "
+            "with a Spark decimal precision, found " +
+              cudf::type_to_name(type),
+            std::invalid_argument);
       }
     }
   }
-  bool const any_try_cast = std::ranges::any_of(try_cast, std::identity{});
+  // Spark decimal paths use the decode with the conversions, in an instance of its own
+  bool const any_spark_decimal = std::ranges::any_of(precisions, [](auto p) { return p != 0; });
+  bool const any_try_cast = std::ranges::any_of(try_cast, std::identity{}) || any_spark_decimal;
 
   extracted_variant_fields result;
   result.status_counts.resize(num_paths);
@@ -3846,7 +4033,11 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
     } else {
       data.emplace_back(static_cast<std::size_t>(num_rows) * cudf::size_of(type), stream, mr);
     }
-    targets.push_back({data.back().data(), kinds[path_idx], type.scale(), try_cast[path_idx]});
+    targets.push_back({data.back().data(),
+                       kinds[path_idx],
+                       type.scale(),
+                       try_cast[path_idx],
+                       precisions[path_idx]});
   }
 
   // Everything the device reads from the host is staged with one copy
@@ -3900,12 +4091,18 @@ extracted_variant_fields extract_typed_variant_fields(column_view const& variant
                                                     d_source_types,
                                                     d_counts.data());
     };
+    // The Spark decimal decode is a kernel instance of its own, so that the others keep their
+    // register use
     if (options.return_source_types) {
-      if (any_try_cast) {
+      if (any_spark_decimal) {
+        launch(decode_located_values_kernel<true, true, true>);
+      } else if (any_try_cast) {
         launch(decode_located_values_kernel<true, true>);
       } else {
         launch(decode_located_values_kernel<true, false>);
       }
+    } else if (any_spark_decimal) {
+      launch(decode_located_values_kernel<false, true, true>);
     } else if (any_try_cast) {
       launch(decode_located_values_kernel<false, true>);
     } else {
