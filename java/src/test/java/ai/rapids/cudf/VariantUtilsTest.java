@@ -4257,4 +4257,115 @@ public class VariantUtilsTest extends CudfTestBase {
       }
     }
   }
+
+  private static long utf8Bytes(String... values) {
+    long length = 0;
+    for (String value : values) {
+      if (value != null) {
+        length += value.getBytes(StandardCharsets.UTF_8).length;
+      }
+    }
+    return length;
+  }
+
+  /**
+   * The STRING columns the typed extraction returns read their data length only when asked;
+   * every size, the data, host copies and slices must still be right, and results closed without
+   * reading anything must not leak.
+   */
+  @Test
+  void typedMultiFieldStringColumnsReportSizes() {
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    List<StructData> rows = new ArrayList<>();
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.string("x")), field("b", VariantEncoder.string("bb0"))))));
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.int64(7)), field("b", VariantEncoder.string("b1"))))));
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.string(""))))));
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.string("été")),
+        field("b", VariantEncoder.string("中"))))));
+    rows.add(null);
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.string("a longer string value")),
+        field("b", VariantEncoder.string(""))))));
+    rows.add(variant(encoder.metadata(), encoder.object(fields(
+        field("a", VariantEncoder.string("z")), field("b", VariantEncoder.string("last"))))));
+    String[][] expected = {
+        {"x", null, "", "été", null, "a longer string value", "z"},
+        {"bb0", "b1", null, "中", null, "", "last"}};
+    String[] paths = {"$.a", "$.b"};
+    DType[] types = {DType.STRING, DType.STRING};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+        VARIANT_TYPE, rows.toArray(new StructData[0]))) {
+      VariantOperationResult[] results =
+          VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0L, true);
+      try {
+        for (int p = 0; p < paths.length; p++) {
+          String[] values = expected[p];
+          ColumnVector value = results[p].getValue();
+          long chars = utf8Bytes(values);
+          assertEquals(chars, value.getData() == null ? 0 : value.getData().getLength());
+          BaseDeviceMemoryBuffer data = value.getDeviceBufferFor(BufferType.DATA);
+          assertEquals(chars, data == null ? 0 : data.getLength());
+          assertEquals(4L * (values.length + 1), value.getOffsets().getLength());
+          long nulls = Arrays.stream(values).filter(v -> v == null).count();
+          assertEquals(nulls, value.getNullCount());
+          assertEquals(values.length - nulls,
+              results[p].getStatusCount(VariantOperationStatus.SUCCESS));
+          StringBuilder all = new StringBuilder();
+          for (String v : values) {
+            if (v != null) {
+              all.append(v);
+            }
+          }
+          byte[] expectedBytes = all.toString().getBytes(StandardCharsets.UTF_8);
+          byte[] actualBytes = new byte[expectedBytes.length];
+          try (HostMemoryBuffer host = HostMemoryBuffer.allocate(chars)) {
+            host.copyFromDeviceBuffer(value.getData());
+            host.getBytes(actualBytes, 0, 0, actualBytes.length);
+          }
+          assertArrayEquals(expectedBytes, actualBytes);
+          try (HostColumnVector host = value.copyToHost()) {
+            for (int i = 0; i < values.length; i++) {
+              if (values[i] == null) {
+                assertTrue(host.isNull(i), paths[p] + " row " + i);
+              } else {
+                assertEquals(values[i], host.getJavaString(i), paths[p] + " row " + i);
+              }
+            }
+          }
+          try (ColumnVector want = ColumnVector.fromStrings(values)) {
+            assertColumnsAreEqual(want, value);
+          }
+          ColumnVector[] parts = value.slice(1, 4, 5, 7);
+          try {
+            String[][] wantParts = {
+                Arrays.copyOfRange(values, 1, 4), Arrays.copyOfRange(values, 5, 7)};
+            for (int s = 0; s < parts.length; s++) {
+              assertEquals(utf8Bytes(wantParts[s]),
+                  parts[s].getData() == null ? 0 : parts[s].getData().getLength());
+              try (ColumnVector want = ColumnVector.fromStrings(wantParts[s])) {
+                assertColumnsAreEqual(want, parts[s]);
+              }
+            }
+          } finally {
+            for (ColumnVector part : parts) {
+              part.close();
+            }
+          }
+        }
+      } finally {
+        for (VariantOperationResult result : results) {
+          result.close();
+        }
+      }
+      // Closed without reading any size; the leak check covers them
+      for (VariantOperationResult result :
+          VariantUtils.extractTypedVariantFields(variant, paths, types, null, 0L, false)) {
+        result.close();
+      }
+    }
+  }
 }
