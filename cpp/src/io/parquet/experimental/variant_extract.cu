@@ -2308,16 +2308,17 @@ __device__ void strip_trailing_zeros(__int128_t& unscaled, int& scale)
   }
 }
 
-// The largest power of ten a double holds exactly, and that power for `exp` in [0, 22]
+// The largest power of ten a double holds exactly
 constexpr int max_exact_pow10 = 22;
 
-__device__ double exact_pow10(int exp)
-{
-  constexpr double pow10[max_exact_pow10 + 1] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-                                                 1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-                                                 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-  return pow10[exp];
-}
+// 10^0 to 10^22, in constant memory: a table local to a function would be built on the stack at
+// every call
+__constant__ double exact_pow10_table[max_exact_pow10 + 1] = {
+  1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+// 10^exp as a double, exactly, for `exp` in [0, 22]
+__device__ double exact_pow10(int exp) { return exact_pow10_table[exp]; }
 
 /**
  * @brief The correctly rounded `double` of a decimal, as `BigDecimal.doubleValue` gives it, when
