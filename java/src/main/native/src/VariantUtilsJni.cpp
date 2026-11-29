@@ -401,6 +401,7 @@ Java_ai_rapids_cudf_VariantUtils_extractTypedVariantFields(JNIEnv* env,
                                                            jintArray j_type_ids,
                                                            jintArray j_scales,
                                                            jbooleanArray j_any_width_integer,
+                                                           jbooleanArray j_spark_try_cast,
                                                            jlong unknown_type_mask,
                                                            jboolean with_status,
                                                            jboolean with_source_types)
@@ -434,6 +435,13 @@ Java_ai_rapids_cudf_VariantUtils_extractTypedVariantFields(JNIEnv* env,
       options.any_width_integer.reserve(any_width.size());
       for (int i = 0; i < any_width.size(); ++i) {
         options.any_width_integer.push_back(any_width[i] != JNI_FALSE);
+      }
+    }
+    if (j_spark_try_cast != nullptr) {
+      cudf::jni::native_jbooleanArray try_cast(env, j_spark_try_cast);
+      options.spark_try_cast.reserve(try_cast.size());
+      for (int i = 0; i < try_cast.size(); ++i) {
+        options.spark_try_cast.push_back(try_cast[i] != JNI_FALSE);
       }
     }
     options.unknown_type_mask   = static_cast<uint64_t>(unknown_type_mask);

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5078,3 +5079,1533 @@ TEST_F(SparkExactLookupTest, KeyChildrenInSeveralPasses)
 }
 
 CUDF_TEST_PROGRAM_MAIN()
+
+namespace {
+
+// The targets a path can be flagged for Spark's TRY cast with, in the order of the Spark tables
+// below: boolean, tinyint, smallint, int, bigint, float, double, string
+std::array<cudf::type_id, 8> const try_cast_targets{cudf::type_id::BOOL8,
+                                                    cudf::type_id::INT8,
+                                                    cudf::type_id::INT16,
+                                                    cudf::type_id::INT32,
+                                                    cudf::type_id::INT64,
+                                                    cudf::type_id::FLOAT32,
+                                                    cudf::type_id::FLOAT64,
+                                                    cudf::type_id::STRING};
+
+// One row's expected result for one target: its status, and when it is SUCCESS its value (an
+// integer or boolean, the bits of a float, NaN, or the text of a string)
+struct try_cell {
+  uint8_t status;
+  int64_t integer{0};
+  uint64_t bits{0};
+  bool nan{false};
+  std::string text{};
+};
+
+try_cell ok_int(int64_t v) { return {static_cast<uint8_t>(op_status::SUCCESS), v}; }
+try_cell ok_f32(uint32_t bits) { return {static_cast<uint8_t>(op_status::SUCCESS), 0, bits}; }
+try_cell ok_f64(uint64_t bits) { return {static_cast<uint8_t>(op_status::SUCCESS), 0, bits}; }
+try_cell ok_nan() { return {static_cast<uint8_t>(op_status::SUCCESS), 0, 0, true}; }
+try_cell ok_str(std::string text)
+{
+  return {static_cast<uint8_t>(op_status::SUCCESS), 0, 0, false, std::move(text)};
+}
+// Spark's TRY cast gives null
+try_cell ovf() { return {static_cast<uint8_t>(op_status::OVERFLOW)}; }
+// The pair is left to the caller
+try_cell unhandled() { return {static_cast<uint8_t>(op_status::TYPE_MISMATCH)}; }
+try_cell malformed_cell() { return {static_cast<uint8_t>(op_status::MALFORMED_VARIANT)}; }
+
+struct try_case {
+  std::string label;
+  std::vector<uint8_t> value;
+  std::array<try_cell, 8> expected;
+};
+
+/**
+ * @brief Extracts field "a" of rows `{a: value}`, one row per case, under every TRY cast target
+ * (plus each target once more without the flag), and checks every row's status, validity, value
+ * and source type against the cases.
+ */
+void expect_try_cases(std::vector<try_case> const& cases)
+{
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (auto const& c : cases) {
+    val_rows.push_back(enc_object({{0, c.value}}));
+  }
+  auto const num_rows = static_cast<cudf::size_type>(val_rows.size());
+  auto const col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows);
+
+  std::vector<std::string_view> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> flags;
+  for (bool const flag : {true, false}) {
+    for (auto const id : try_cast_targets) {
+      paths.push_back("a");
+      types.emplace_back(id);
+      flags.push_back(flag);
+    }
+  }
+  expns::extract_variant_fields_options options;
+  options.spark_try_cast      = flags;
+  options.return_statuses     = true;
+  options.return_source_types = true;
+  auto const stream           = cudf::test::get_default_stream();
+  auto const got = expns::extract_typed_variant_fields(col, paths, types, options, stream);
+
+  for (std::size_t t = 0; t < try_cast_targets.size(); ++t) {
+    auto const target = try_cast_targets[t];
+    SCOPED_TRACE(cudf::type_to_name(cudf::data_type{target}));
+    auto const column   = got.columns->get_column(static_cast<cudf::size_type>(t)).view();
+    auto const statuses = cudf::test::to_host<uint8_t>(*got.statuses[t]).first;
+    auto const sources  = cudf::test::to_host<uint8_t>(*got.source_types[t]).first;
+    auto const plain_statuses =
+      cudf::test::to_host<uint8_t>(*got.statuses[t + try_cast_targets.size()]).first;
+    std::vector<std::string> texts;
+    std::vector<int64_t> integers(num_rows);
+    std::vector<uint64_t> bits(num_rows);
+    switch (target) {
+      case cudf::type_id::STRING: {
+        auto const h = cudf::test::to_host<std::string>(column).first;
+        texts.assign(h.begin(), h.end());
+        break;
+      }
+      case cudf::type_id::BOOL8: {
+        auto const h = cudf::test::to_host<bool>(column).first;
+        std::copy(h.begin(), h.end(), integers.begin());
+        break;
+      }
+      case cudf::type_id::INT8: {
+        auto const h = cudf::test::to_host<int8_t>(column).first;
+        std::copy(h.begin(), h.end(), integers.begin());
+        break;
+      }
+      case cudf::type_id::INT16: {
+        auto const h = cudf::test::to_host<int16_t>(column).first;
+        std::copy(h.begin(), h.end(), integers.begin());
+        break;
+      }
+      case cudf::type_id::INT32: {
+        auto const h = cudf::test::to_host<int32_t>(column).first;
+        std::copy(h.begin(), h.end(), integers.begin());
+        break;
+      }
+      case cudf::type_id::INT64: {
+        auto const h = cudf::test::to_host<int64_t>(column).first;
+        std::copy(h.begin(), h.end(), integers.begin());
+        break;
+      }
+      case cudf::type_id::FLOAT32: {
+        auto const h = cudf::test::to_host<float>(column).first;
+        std::transform(h.begin(), h.end(), bits.begin(), [](float v) {
+          return uint64_t{std::bit_cast<uint32_t>(v)};
+        });
+        break;
+      }
+      default: {
+        auto const h = cudf::test::to_host<double>(column).first;
+        std::transform(
+          h.begin(), h.end(), bits.begin(), [](double v) { return std::bit_cast<uint64_t>(v); });
+      }
+    }
+    auto const mask =
+      column.nullable() ? cudf::test::bitmask_to_host(column) : std::vector<cudf::bitmask_type>{};
+    cudf::size_type successes = 0;
+    for (cudf::size_type row = 0; row < num_rows; ++row) {
+      auto const& c    = cases[row];
+      auto const& cell = c.expected[t];
+      SCOPED_TRACE(c.label);
+      EXPECT_EQ(int{statuses[row]}, int{cell.status});
+      bool const is_valid = mask.empty() || cudf::bit_is_set(mask.data(), row);
+      EXPECT_EQ(is_valid, cell.status == static_cast<uint8_t>(op_status::SUCCESS));
+      // Without the flag the row is what the plain decode gives, and only a value of another
+      // type is converted with it
+      if (plain_statuses[row] != static_cast<uint8_t>(op_status::TYPE_MISMATCH)) {
+        EXPECT_EQ(int{statuses[row]}, int{plain_statuses[row]});
+      }
+      if (statuses[row] == static_cast<uint8_t>(op_status::TYPE_MISMATCH)) {
+        EXPECT_NE(int{sources[row]}, int{expns::variant_no_source_type});
+      } else {
+        EXPECT_EQ(int{sources[row]}, int{expns::variant_no_source_type});
+      }
+      if (cell.status != static_cast<uint8_t>(op_status::SUCCESS) || !is_valid) { continue; }
+      ++successes;
+      switch (target) {
+        case cudf::type_id::STRING: EXPECT_EQ(texts[row], cell.text); break;
+        case cudf::type_id::FLOAT32:
+          if (cell.nan) {
+            EXPECT_TRUE(std::isnan(std::bit_cast<float>(static_cast<uint32_t>(bits[row]))));
+          } else {
+            EXPECT_EQ(bits[row], cell.bits)
+              << std::bit_cast<float>(static_cast<uint32_t>(bits[row]));
+          }
+          break;
+        case cudf::type_id::FLOAT64:
+          if (cell.nan) {
+            EXPECT_TRUE(std::isnan(std::bit_cast<double>(bits[row])));
+          } else {
+            EXPECT_EQ(bits[row], cell.bits) << std::bit_cast<double>(bits[row]);
+          }
+          break;
+        default: EXPECT_EQ(integers[row], cell.integer);
+      }
+    }
+    EXPECT_EQ(column.null_count(), num_rows - successes);
+  }
+}
+
+}  // namespace
+
+struct SparkTryCastTest : public cudf::test::BaseFixture {};
+
+// Every row of this table was produced by CPU Spark 4.1.1 (spark-4.1.1-bin-hadoop3, local, Java
+// 17): `try_variant_get(v, '$', t)` for t in boolean, tinyint, smallint, int, bigint, float, double
+// and string, with v = parse_json('<integer or decimal text>'), parse_json('true' / 'false'),
+// CAST(CAST('<text>' AS DOUBLE) AS VARIANT) or CAST(CAST('<text>' AS FLOAT) AS VARIANT)
+// (multifield-native/coerce/n3-n4/spark/spark_expected.py, expected.json). The values are
+// encoded as Spark stores them (the smallest integer width, the decimal width that holds the
+// text's digits and scale). A null from Spark is OVERFLOW here; a pair that the native code leaves
+// to the caller is TYPE_MISMATCH (DOUBLE and FLOAT to STRING, and decimals to DOUBLE or FLOAT
+// outside the exactly computed range); every other result is Spark's.
+TEST_F(SparkTryCastTest, MatchesSpark411)
+{
+  // clang-format off
+  std::vector<try_case> const cases{
+    {"long 0",
+     enc_int8(0),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), ok_str("0")}},
+    {"long 1",
+     enc_int8(1),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f800000U), ok_f64(0x3ff0000000000000ULL), ok_str("1")}},
+    {"long -1",
+     enc_int8(-1),
+     {ok_int(1), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_f32(0xbf800000U), ok_f64(0xbff0000000000000ULL), ok_str("-1")}},
+    {"long 7",
+     enc_int8(7),
+     {ok_int(1), ok_int(7LL), ok_int(7LL), ok_int(7LL), ok_int(7LL), ok_f32(0x40e00000U), ok_f64(0x401c000000000000ULL), ok_str("7")}},
+    {"long 127",
+     enc_int8(127),
+     {ok_int(1), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_f32(0x42fe0000U), ok_f64(0x405fc00000000000ULL), ok_str("127")}},
+    {"long 128",
+     enc_int16(128),
+     {ok_int(1), ovf(), ok_int(128LL), ok_int(128LL), ok_int(128LL), ok_f32(0x43000000U), ok_f64(0x4060000000000000ULL), ok_str("128")}},
+    {"long -128",
+     enc_int8(-128),
+     {ok_int(1), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_f32(0xc3000000U), ok_f64(0xc060000000000000ULL), ok_str("-128")}},
+    {"long -129",
+     enc_int16(-129),
+     {ok_int(1), ovf(), ok_int(-129LL), ok_int(-129LL), ok_int(-129LL), ok_f32(0xc3010000U), ok_f64(0xc060200000000000ULL), ok_str("-129")}},
+    {"long 255",
+     enc_int16(255),
+     {ok_int(1), ovf(), ok_int(255LL), ok_int(255LL), ok_int(255LL), ok_f32(0x437f0000U), ok_f64(0x406fe00000000000ULL), ok_str("255")}},
+    {"long 32767",
+     enc_int16(32767),
+     {ok_int(1), ovf(), ok_int(32767LL), ok_int(32767LL), ok_int(32767LL), ok_f32(0x46fffe00U), ok_f64(0x40dfffc000000000ULL), ok_str("32767")}},
+    {"long 32768",
+     enc_int32(32768),
+     {ok_int(1), ovf(), ovf(), ok_int(32768LL), ok_int(32768LL), ok_f32(0x47000000U), ok_f64(0x40e0000000000000ULL), ok_str("32768")}},
+    {"long -32768",
+     enc_int16(-32768),
+     {ok_int(1), ovf(), ok_int(-32768LL), ok_int(-32768LL), ok_int(-32768LL), ok_f32(0xc7000000U), ok_f64(0xc0e0000000000000ULL), ok_str("-32768")}},
+    {"long -32769",
+     enc_int32(-32769),
+     {ok_int(1), ovf(), ovf(), ok_int(-32769LL), ok_int(-32769LL), ok_f32(0xc7000100U), ok_f64(0xc0e0002000000000ULL), ok_str("-32769")}},
+    {"long 65535",
+     enc_int32(65535),
+     {ok_int(1), ovf(), ovf(), ok_int(65535LL), ok_int(65535LL), ok_f32(0x477fff00U), ok_f64(0x40efffe000000000ULL), ok_str("65535")}},
+    {"long 2147483647",
+     enc_int32(2147483647),
+     {ok_int(1), ovf(), ovf(), ok_int(2147483647LL), ok_int(2147483647LL), ok_f32(0x4f000000U), ok_f64(0x41dfffffffc00000ULL), ok_str("2147483647")}},
+    {"long 2147483648",
+     enc_int64(2147483648LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483648LL), ok_f32(0x4f000000U), ok_f64(0x41e0000000000000ULL), ok_str("2147483648")}},
+    {"long -2147483648",
+     enc_int32(-2147483648),
+     {ok_int(1), ovf(), ovf(), ok_int(-2147483648LL), ok_int(-2147483648LL), ok_f32(0xcf000000U), ok_f64(0xc1e0000000000000ULL), ok_str("-2147483648")}},
+    {"long -2147483649",
+     enc_int64(-2147483649LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483649LL), ok_f32(0xcf000000U), ok_f64(0xc1e0000000200000ULL), ok_str("-2147483649")}},
+    {"long 16777216",
+     enc_int32(16777216),
+     {ok_int(1), ovf(), ovf(), ok_int(16777216LL), ok_int(16777216LL), ok_f32(0x4b800000U), ok_f64(0x4170000000000000ULL), ok_str("16777216")}},
+    {"long 16777217",
+     enc_int32(16777217),
+     {ok_int(1), ovf(), ovf(), ok_int(16777217LL), ok_int(16777217LL), ok_f32(0x4b800000U), ok_f64(0x4170000010000000ULL), ok_str("16777217")}},
+    {"long 16777219",
+     enc_int32(16777219),
+     {ok_int(1), ovf(), ovf(), ok_int(16777219LL), ok_int(16777219LL), ok_f32(0x4b800002U), ok_f64(0x4170000030000000ULL), ok_str("16777219")}},
+    {"long 123456789",
+     enc_int32(123456789),
+     {ok_int(1), ovf(), ovf(), ok_int(123456789LL), ok_int(123456789LL), ok_f32(0x4ceb79a3U), ok_f64(0x419d6f3454000000ULL), ok_str("123456789")}},
+    {"long 9007199254740991",
+     enc_int64(9007199254740991LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740991LL), ok_f32(0x5a000000U), ok_f64(0x433fffffffffffffULL), ok_str("9007199254740991")}},
+    {"long 9007199254740992",
+     enc_int64(9007199254740992LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740992LL), ok_f32(0x5a000000U), ok_f64(0x4340000000000000ULL), ok_str("9007199254740992")}},
+    {"long 9007199254740993",
+     enc_int64(9007199254740993LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740993LL), ok_f32(0x5a000000U), ok_f64(0x4340000000000000ULL), ok_str("9007199254740993")}},
+    {"long 9007199254740995",
+     enc_int64(9007199254740995LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740995LL), ok_f32(0x5a000000U), ok_f64(0x4340000000000002ULL), ok_str("9007199254740995")}},
+    {"long 4611686018427387905",
+     enc_int64(4611686018427387905LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(4611686018427387905LL), ok_f32(0x5e800000U), ok_f64(0x43d0000000000000ULL), ok_str("4611686018427387905")}},
+    {"long 9223372036854775807",
+     enc_int64(9223372036854775807LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), ok_f32(0x5f000000U), ok_f64(0x43e0000000000000ULL), ok_str("9223372036854775807")}},
+    {"long -9223372036854775808",
+     enc_int64(std::numeric_limits<int64_t>::min()),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(std::numeric_limits<int64_t>::min()), ok_f32(0xdf000000U), ok_f64(0xc3e0000000000000ULL), ok_str("-9223372036854775808")}},
+    {"long -9223372036854775807",
+     enc_int64(-9223372036854775807LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-9223372036854775807LL), ok_f32(0xdf000000U), ok_f64(0xc3e0000000000000ULL), ok_str("-9223372036854775807")}},
+    {"long 1000000000000",
+     enc_int64(1000000000000LL),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(1000000000000LL), ok_f32(0x5368d4a5U), ok_f64(0x426d1a94a2000000ULL), ok_str("1000000000000")}},
+    {"double 0.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x0000000000000000ULL})),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), unhandled()}},
+    {"double -0.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x8000000000000000ULL})),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x80000000U), ok_f64(0x8000000000000000ULL), unhandled()}},
+    {"double 1.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3ff0000000000000ULL})),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f800000U), ok_f64(0x3ff0000000000000ULL), unhandled()}},
+    {"double 1.5",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3ff8000000000000ULL})),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3fc00000U), ok_f64(0x3ff8000000000000ULL), unhandled()}},
+    {"double -1.5",
+     enc_float64(std::bit_cast<double>(uint64_t{0xbff8000000000000ULL})),
+     {ok_int(1), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_f32(0xbfc00000U), ok_f64(0xbff8000000000000ULL), unhandled()}},
+    {"double 2.5",
+     enc_float64(std::bit_cast<double>(uint64_t{0x4004000000000000ULL})),
+     {ok_int(1), ok_int(2LL), ok_int(2LL), ok_int(2LL), ok_int(2LL), ok_f32(0x40200000U), ok_f64(0x4004000000000000ULL), unhandled()}},
+    {"double -2.5",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc004000000000000ULL})),
+     {ok_int(1), ok_int(-2LL), ok_int(-2LL), ok_int(-2LL), ok_int(-2LL), ok_f32(0xc0200000U), ok_f64(0xc004000000000000ULL), unhandled()}},
+    {"double 0.9999999",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3fefffffca501acbULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3f7ffffeU), ok_f64(0x3fefffffca501acbULL), unhandled()}},
+    {"double -0.9999999",
+     enc_float64(std::bit_cast<double>(uint64_t{0xbfefffffca501acbULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0xbf7ffffeU), ok_f64(0xbfefffffca501acbULL), unhandled()}},
+    {"double 127.9",
+     enc_float64(std::bit_cast<double>(uint64_t{0x405ff9999999999aULL})),
+     {ok_int(1), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_f32(0x42ffcccdU), ok_f64(0x405ff9999999999aULL), unhandled()}},
+    {"double 128.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x4060000000000000ULL})),
+     {ok_int(1), ovf(), ok_int(128LL), ok_int(128LL), ok_int(128LL), ok_f32(0x43000000U), ok_f64(0x4060000000000000ULL), unhandled()}},
+    {"double -128.9",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc0601ccccccccccdULL})),
+     {ok_int(1), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_f32(0xc300e666U), ok_f64(0xc0601ccccccccccdULL), unhandled()}},
+    {"double -129.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc060200000000000ULL})),
+     {ok_int(1), ovf(), ok_int(-129LL), ok_int(-129LL), ok_int(-129LL), ok_f32(0xc3010000U), ok_f64(0xc060200000000000ULL), unhandled()}},
+    {"double 32767.99",
+     enc_float64(std::bit_cast<double>(uint64_t{0x40dfffff5c28f5c3ULL})),
+     {ok_int(1), ovf(), ok_int(32767LL), ok_int(32767LL), ok_int(32767LL), ok_f32(0x46fffffbU), ok_f64(0x40dfffff5c28f5c3ULL), unhandled()}},
+    {"double 32768.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x40e0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ok_int(32768LL), ok_int(32768LL), ok_f32(0x47000000U), ok_f64(0x40e0000000000000ULL), unhandled()}},
+    {"double -32768.99",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc0e0001fae147ae1ULL})),
+     {ok_int(1), ovf(), ok_int(-32768LL), ok_int(-32768LL), ok_int(-32768LL), ok_f32(0xc70000fdU), ok_f64(0xc0e0001fae147ae1ULL), unhandled()}},
+    {"double 2147483647.5",
+     enc_float64(std::bit_cast<double>(uint64_t{0x41dfffffffe00000ULL})),
+     {ok_int(1), ovf(), ovf(), ok_int(2147483647LL), ok_int(2147483647LL), ok_f32(0x4f000000U), ok_f64(0x41dfffffffe00000ULL), unhandled()}},
+    {"double 2147483648.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0x41e0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483648LL), ok_f32(0x4f000000U), ok_f64(0x41e0000000000000ULL), unhandled()}},
+    {"double -2147483648.9",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc1e00000001ccccdULL})),
+     {ok_int(1), ovf(), ovf(), ok_int(-2147483648LL), ok_int(-2147483648LL), ok_f32(0xcf000000U), ok_f64(0xc1e00000001ccccdULL), unhandled()}},
+    {"double -2147483649.0",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc1e0000000200000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483649LL), ok_f32(0xcf000000U), ok_f64(0xc1e0000000200000ULL), unhandled()}},
+    {"double 9.223372036854775E18",
+     enc_float64(std::bit_cast<double>(uint64_t{0x43dfffffffffffffULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854774784LL), ok_f32(0x5f000000U), ok_f64(0x43dfffffffffffffULL), unhandled()}},
+    {"double 9.2233720368547758E18",
+     enc_float64(std::bit_cast<double>(uint64_t{0x43e0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), ok_f32(0x5f000000U), ok_f64(0x43e0000000000000ULL), unhandled()}},
+    {"double -9.2233720368547758E18",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc3e0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(std::numeric_limits<int64_t>::min()), ok_f32(0xdf000000U), ok_f64(0xc3e0000000000000ULL), unhandled()}},
+    {"double -9.223372036854777E18",
+     enc_float64(std::bit_cast<double>(uint64_t{0xc3e0000000000001ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0xdf000000U), ok_f64(0xc3e0000000000001ULL), unhandled()}},
+    {"double 1.8446744073709552E19",
+     enc_float64(std::bit_cast<double>(uint64_t{0x43f0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x5f800000U), ok_f64(0x43f0000000000000ULL), unhandled()}},
+    {"double 1.0E19",
+     enc_float64(std::bit_cast<double>(uint64_t{0x43e158e460913d00ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x5f0ac723U), ok_f64(0x43e158e460913d00ULL), unhandled()}},
+    {"double NaN",
+     enc_float64(std::bit_cast<double>(uint64_t{0x7ff8000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_nan(), ok_nan(), unhandled()}},
+    {"double Infinity",
+     enc_float64(std::bit_cast<double>(uint64_t{0x7ff0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f800000U), ok_f64(0x7ff0000000000000ULL), unhandled()}},
+    {"double -Infinity",
+     enc_float64(std::bit_cast<double>(uint64_t{0xfff0000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0xff800000U), ok_f64(0xfff0000000000000ULL), unhandled()}},
+    {"double 1.0E300",
+     enc_float64(std::bit_cast<double>(uint64_t{0x7e37e43c8800759cULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f800000U), ok_f64(0x7e37e43c8800759cULL), unhandled()}},
+    {"double -1.0E300",
+     enc_float64(std::bit_cast<double>(uint64_t{0xfe37e43c8800759cULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0xff800000U), ok_f64(0xfe37e43c8800759cULL), unhandled()}},
+    {"double 3.4028234663852886E38",
+     enc_float64(std::bit_cast<double>(uint64_t{0x47efffffe0000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f7fffffU), ok_f64(0x47efffffe0000000ULL), unhandled()}},
+    {"double 3.4028235677973366E38",
+     enc_float64(std::bit_cast<double>(uint64_t{0x47effffff0000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f800000U), ok_f64(0x47effffff0000000ULL), unhandled()}},
+    {"double 3.402823567797337E38",
+     enc_float64(std::bit_cast<double>(uint64_t{0x47effffff0000001ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f800000U), ok_f64(0x47effffff0000001ULL), unhandled()}},
+    {"double 1.0E-50",
+     enc_float64(std::bit_cast<double>(uint64_t{0x358dee7a4ad4b81fULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x358dee7a4ad4b81fULL), unhandled()}},
+    {"double 1.401298464324817E-45",
+     enc_float64(std::bit_cast<double>(uint64_t{0x36a0000000000000ULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000001U), ok_f64(0x36a0000000000000ULL), unhandled()}},
+    {"double 7.006492321624085E-46",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3690000000000000ULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x3690000000000000ULL), unhandled()}},
+    {"double 4.9E-324",
+     enc_float64(std::bit_cast<double>(uint64_t{0x0000000000000001ULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000001ULL), unhandled()}},
+    {"double 0.1",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3fb999999999999aULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3dcccccdU), ok_f64(0x3fb999999999999aULL), unhandled()}},
+    {"double 1.0E-7",
+     enc_float64(std::bit_cast<double>(uint64_t{0x3e7ad7f29abcaf48ULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x33d6bf95U), ok_f64(0x3e7ad7f29abcaf48ULL), unhandled()}},
+    {"double 123456.789",
+     enc_float64(std::bit_cast<double>(uint64_t{0x40fe240c9fbe76c9ULL})),
+     {ok_int(1), ovf(), ovf(), ok_int(123456LL), ok_int(123456LL), ok_f32(0x47f12065U), ok_f64(0x40fe240c9fbe76c9ULL), unhandled()}},
+    {"double 9.007199254740993E15",
+     enc_float64(std::bit_cast<double>(uint64_t{0x4340000000000000ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740992LL), ok_f32(0x5a000000U), ok_f64(0x4340000000000000ULL), unhandled()}},
+    {"double 1.0E20",
+     enc_float64(std::bit_cast<double>(uint64_t{0x4415af1d78b58c40ULL})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x60ad78ecU), ok_f64(0x4415af1d78b58c40ULL), unhandled()}},
+    {"double -1.0E-300",
+     enc_float64(std::bit_cast<double>(uint64_t{0x81a56e1fc2f8f359ULL})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x80000000U), ok_f64(0x81a56e1fc2f8f359ULL), unhandled()}},
+    {"float 0.0",
+     enc_float32(std::bit_cast<float>(uint32_t{0x00000000U})),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), unhandled()}},
+    {"float -0.0",
+     enc_float32(std::bit_cast<float>(uint32_t{0x80000000U})),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x80000000U), ok_f64(0x8000000000000000ULL), unhandled()}},
+    {"float 1.5",
+     enc_float32(std::bit_cast<float>(uint32_t{0x3fc00000U})),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3fc00000U), ok_f64(0x3ff8000000000000ULL), unhandled()}},
+    {"float -2.5",
+     enc_float32(std::bit_cast<float>(uint32_t{0xc0200000U})),
+     {ok_int(1), ok_int(-2LL), ok_int(-2LL), ok_int(-2LL), ok_int(-2LL), ok_f32(0xc0200000U), ok_f64(0xc004000000000000ULL), unhandled()}},
+    {"float 0.1",
+     enc_float32(std::bit_cast<float>(uint32_t{0x3dcccccdU})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3dcccccdU), ok_f64(0x3fb99999a0000000ULL), unhandled()}},
+    {"float 2.14748352E9",
+     enc_float32(std::bit_cast<float>(uint32_t{0x4effffffU})),
+     {ok_int(1), ovf(), ovf(), ok_int(2147483520LL), ok_int(2147483520LL), ok_f32(0x4effffffU), ok_f64(0x41dfffffe0000000ULL), unhandled()}},
+    {"float 2.14748365E9",
+     enc_float32(std::bit_cast<float>(uint32_t{0x4f000000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483648LL), ok_f32(0x4f000000U), ok_f64(0x41e0000000000000ULL), unhandled()}},
+    {"float -2.14748365E9",
+     enc_float32(std::bit_cast<float>(uint32_t{0xcf000000U})),
+     {ok_int(1), ovf(), ovf(), ok_int(-2147483648LL), ok_int(-2147483648LL), ok_f32(0xcf000000U), ok_f64(0xc1e0000000000000ULL), unhandled()}},
+    {"float -2.14748378E9",
+     enc_float32(std::bit_cast<float>(uint32_t{0xcf000001U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483904LL), ok_f32(0xcf000001U), ok_f64(0xc1e0000020000000ULL), unhandled()}},
+    {"float 9.223372E18",
+     enc_float32(std::bit_cast<float>(uint32_t{0x5f000000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), ok_f32(0x5f000000U), ok_f64(0x43e0000000000000ULL), unhandled()}},
+    {"float -9.223372E18",
+     enc_float32(std::bit_cast<float>(uint32_t{0xdf000000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(std::numeric_limits<int64_t>::min()), ok_f32(0xdf000000U), ok_f64(0xc3e0000000000000ULL), unhandled()}},
+    {"float 9.2233725E18",
+     enc_float32(std::bit_cast<float>(uint32_t{0x5f000000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), ok_f32(0x5f000000U), ok_f64(0x43e0000000000000ULL), unhandled()}},
+    {"float 1.0E20",
+     enc_float32(std::bit_cast<float>(uint32_t{0x60ad78ecU})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x60ad78ecU), ok_f64(0x4415af1d80000000ULL), unhandled()}},
+    {"float NaN",
+     enc_float32(std::bit_cast<float>(uint32_t{0x7fc00000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_nan(), ok_nan(), unhandled()}},
+    {"float Infinity",
+     enc_float32(std::bit_cast<float>(uint32_t{0x7f800000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f800000U), ok_f64(0x7ff0000000000000ULL), unhandled()}},
+    {"float -Infinity",
+     enc_float32(std::bit_cast<float>(uint32_t{0xff800000U})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0xff800000U), ok_f64(0xfff0000000000000ULL), unhandled()}},
+    {"float 3.4028235E38",
+     enc_float32(std::bit_cast<float>(uint32_t{0x7f7fffffU})),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), ok_f32(0x7f7fffffU), ok_f64(0x47efffffe0000000ULL), unhandled()}},
+    {"float 1.4E-45",
+     enc_float32(std::bit_cast<float>(uint32_t{0x00000001U})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000001U), ok_f64(0x36a0000000000000ULL), unhandled()}},
+    {"float 16777216.0",
+     enc_float32(std::bit_cast<float>(uint32_t{0x4b800000U})),
+     {ok_int(1), ovf(), ovf(), ok_int(16777216LL), ok_int(16777216LL), ok_f32(0x4b800000U), ok_f64(0x4170000000000000ULL), unhandled()}},
+    {"float 16777218.0",
+     enc_float32(std::bit_cast<float>(uint32_t{0x4b800001U})),
+     {ok_int(1), ovf(), ovf(), ok_int(16777218LL), ok_int(16777218LL), ok_f32(0x4b800001U), ok_f64(0x4170000020000000ULL), unhandled()}},
+    {"float 127.5",
+     enc_float32(std::bit_cast<float>(uint32_t{0x42ff0000U})),
+     {ok_int(1), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_f32(0x42ff0000U), ok_f64(0x405fe00000000000ULL), unhandled()}},
+    {"float -128.5",
+     enc_float32(std::bit_cast<float>(uint32_t{0xc3008000U})),
+     {ok_int(1), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_f32(0xc3008000U), ok_f64(0xc060100000000000ULL), unhandled()}},
+    {"float 32767.9",
+     enc_float32(std::bit_cast<float>(uint32_t{0x46ffffcdU})),
+     {ok_int(1), ovf(), ok_int(32767LL), ok_int(32767LL), ok_int(32767LL), ok_f32(0x46ffffcdU), ok_f64(0x40dffff9a0000000ULL), unhandled()}},
+    {"float 1.0E-7",
+     enc_float32(std::bit_cast<float>(uint32_t{0x33d6bf95U})),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x33d6bf95U), ok_f64(0x3e7ad7f2a0000000ULL), unhandled()}},
+    {"decimal 0.0",
+     enc_decimal4(0, 1),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), ok_str("0")}},
+    {"decimal 0.00000",
+     enc_decimal4(0, 5),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), ok_str("0")}},
+    {"decimal -0.0",
+     enc_decimal4(0, 1),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), ok_str("0")}},
+    {"decimal 1.0",
+     enc_decimal4(10, 1),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f800000U), ok_f64(0x3ff0000000000000ULL), ok_str("1")}},
+    {"decimal 1.500",
+     enc_decimal4(1500, 3),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3fc00000U), ok_f64(0x3ff8000000000000ULL), ok_str("1.5")}},
+    {"decimal -1.500",
+     enc_decimal4(-1500, 3),
+     {ok_int(1), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_f32(0xbfc00000U), ok_f64(0xbff8000000000000ULL), ok_str("-1.5")}},
+    {"decimal 0.5",
+     enc_decimal4(5, 1),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3f000000U), ok_f64(0x3fe0000000000000ULL), ok_str("0.5")}},
+    {"decimal -0.5",
+     enc_decimal4(-5, 1),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0xbf000000U), ok_f64(0xbfe0000000000000ULL), ok_str("-0.5")}},
+    {"decimal 0.0000001",
+     enc_decimal4(1, 7),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x33d6bf95U), ok_f64(0x3e7ad7f29abcaf48ULL), ok_str("0.0000001")}},
+    {"decimal 0.00000010",
+     enc_decimal4(10, 8),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x33d6bf95U), ok_f64(0x3e7ad7f29abcaf48ULL), ok_str("0.0000001")}},
+    {"decimal 0.000001",
+     enc_decimal4(1, 6),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x358637bdU), ok_f64(0x3eb0c6f7a0b5ed8dULL), ok_str("0.000001")}},
+    {"decimal 0.0000010",
+     enc_decimal4(10, 7),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x358637bdU), ok_f64(0x3eb0c6f7a0b5ed8dULL), ok_str("0.000001")}},
+    {"decimal -0.0000001",
+     enc_decimal4(-1, 7),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0xb3d6bf95U), ok_f64(0xbe7ad7f29abcaf48ULL), ok_str("-0.0000001")}},
+    {"decimal 123.4500",
+     enc_decimal4(1234500, 4),
+     {ok_int(1), ok_int(123LL), ok_int(123LL), ok_int(123LL), ok_int(123LL), ok_f32(0x42f6e666U), ok_f64(0x405edccccccccccdULL), ok_str("123.45")}},
+    {"decimal 100.0",
+     enc_decimal4(1000, 1),
+     {ok_int(1), ok_int(100LL), ok_int(100LL), ok_int(100LL), ok_int(100LL), ok_f32(0x42c80000U), ok_f64(0x4059000000000000ULL), ok_str("100")}},
+    {"decimal 100.00",
+     enc_decimal4(10000, 2),
+     {ok_int(1), ok_int(100LL), ok_int(100LL), ok_int(100LL), ok_int(100LL), ok_f32(0x42c80000U), ok_f64(0x4059000000000000ULL), ok_str("100")}},
+    {"decimal 1000000.0",
+     enc_decimal4(10000000, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(1000000LL), ok_int(1000000LL), ok_f32(0x49742400U), ok_f64(0x412e848000000000ULL), ok_str("1000000")}},
+    {"decimal 10.10",
+     enc_decimal4(1010, 2),
+     {ok_int(1), ok_int(10LL), ok_int(10LL), ok_int(10LL), ok_int(10LL), ok_f32(0x4121999aU), ok_f64(0x4024333333333333ULL), ok_str("10.1")}},
+    {"decimal 1.1",
+     enc_decimal4(11, 1),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f8ccccdU), ok_f64(0x3ff199999999999aULL), ok_str("1.1")}},
+    {"decimal 0.1",
+     enc_decimal4(1, 1),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3dcccccdU), ok_f64(0x3fb999999999999aULL), ok_str("0.1")}},
+    {"decimal 0.2",
+     enc_decimal4(2, 1),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3e4ccccdU), ok_f64(0x3fc999999999999aULL), ok_str("0.2")}},
+    {"decimal 0.3",
+     enc_decimal4(3, 1),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3e99999aU), ok_f64(0x3fd3333333333333ULL), ok_str("0.3")}},
+    {"decimal 3.14159",
+     enc_decimal4(314159, 5),
+     {ok_int(1), ok_int(3LL), ok_int(3LL), ok_int(3LL), ok_int(3LL), ok_f32(0x40490fd0U), ok_f64(0x400921f9f01b866eULL), ok_str("3.14159")}},
+    {"decimal -3.14159",
+     enc_decimal4(-314159, 5),
+     {ok_int(1), ok_int(-3LL), ok_int(-3LL), ok_int(-3LL), ok_int(-3LL), ok_f32(0xc0490fd0U), ok_f64(0xc00921f9f01b866eULL), ok_str("-3.14159")}},
+    {"decimal 127.9",
+     enc_decimal4(1279, 1),
+     {ok_int(1), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_int(127LL), ok_f32(0x42ffcccdU), ok_f64(0x405ff9999999999aULL), ok_str("127.9")}},
+    {"decimal 127.99999999999999999",
+     enc_decimal16(((__int128_t{0LL} << 64) | __int128_t{0xb1a2bc2ec4ffffffULL}), 17),
+     {ok_int(1), ovf(), ok_int(128LL), ok_int(128LL), ok_int(127LL), unhandled(), unhandled(), ok_str("127.99999999999999999")}},
+    {"decimal 128.0",
+     enc_decimal4(1280, 1),
+     {ok_int(1), ovf(), ok_int(128LL), ok_int(128LL), ok_int(128LL), ok_f32(0x43000000U), ok_f64(0x4060000000000000ULL), ok_str("128")}},
+    {"decimal -128.9",
+     enc_decimal4(-1289, 1),
+     {ok_int(1), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_int(-128LL), ok_f32(0xc300e666U), ok_f64(0xc0601ccccccccccdULL), ok_str("-128.9")}},
+    {"decimal -128.99999999999999999",
+     enc_decimal16(((__int128_t{-1LL} << 64) | __int128_t{0x4cf9fe58dd760001ULL}), 17),
+     {ok_int(1), ovf(), ok_int(-129LL), ok_int(-129LL), ok_int(-128LL), unhandled(), unhandled(), ok_str("-128.99999999999999999")}},
+    {"decimal -129.0",
+     enc_decimal4(-1290, 1),
+     {ok_int(1), ovf(), ok_int(-129LL), ok_int(-129LL), ok_int(-129LL), ok_f32(0xc3010000U), ok_f64(0xc060200000000000ULL), ok_str("-129")}},
+    {"decimal 32767.5",
+     enc_decimal4(327675, 1),
+     {ok_int(1), ovf(), ok_int(32767LL), ok_int(32767LL), ok_int(32767LL), ok_f32(0x46ffff00U), ok_f64(0x40dfffe000000000ULL), ok_str("32767.5")}},
+    {"decimal 32768.0",
+     enc_decimal4(327680, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(32768LL), ok_int(32768LL), ok_f32(0x47000000U), ok_f64(0x40e0000000000000ULL), ok_str("32768")}},
+    {"decimal -32768.9",
+     enc_decimal4(-327689, 1),
+     {ok_int(1), ovf(), ok_int(-32768LL), ok_int(-32768LL), ok_int(-32768LL), ok_f32(0xc70000e6U), ok_f64(0xc0e0001ccccccccdULL), ok_str("-32768.9")}},
+    {"decimal 2147483647.4",
+     enc_decimal8(21474836474LL, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(2147483647LL), ok_int(2147483647LL), ok_f32(0x4f000000U), ok_f64(0x41dfffffffd9999aULL), ok_str("2147483647.4")}},
+    {"decimal 2147483647.9999999",
+     enc_decimal8(21474836479999999LL, 7),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483647LL), unhandled(), unhandled(), ok_str("2147483647.9999999")}},
+    {"decimal 2147483647.9999999999",
+     enc_decimal16(((__int128_t{1LL} << 64) | __int128_t{0x2a05f1ffffffffffULL}), 10),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483647LL), unhandled(), unhandled(), ok_str("2147483647.9999999999")}},
+    {"decimal 2147483647.99999999999999999999",
+     enc_decimal16(((__int128_t{11641532182LL} << 64) | __int128_t{0xb187ffffffffffffULL}), 20),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483647LL), unhandled(), unhandled(), ok_str("2147483647.99999999999999999999")}},
+    {"decimal 2147483648.0",
+     enc_decimal8(21474836480LL, 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(2147483648LL), ok_f32(0x4f000000U), ok_f64(0x41e0000000000000ULL), ok_str("2147483648")}},
+    {"decimal -2147483648.9999999",
+     enc_decimal8(-21474836489999999LL, 7),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483648LL), unhandled(), unhandled(), ok_str("-2147483648.9999999")}},
+    {"decimal -2147483648.9999999999",
+     enc_decimal16(((__int128_t{-2LL} << 64) | __int128_t{0xd5fa0dfdabf41c01ULL}), 10),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483648LL), unhandled(), unhandled(), ok_str("-2147483648.9999999999")}},
+    {"decimal -2147483649.0",
+     enc_decimal8(-21474836490LL, 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(-2147483649LL), ok_f32(0xcf000000U), ok_f64(0xc1e0000000200000ULL), ok_str("-2147483649")}},
+    {"decimal 5.99999999999999999999999",
+     enc_decimal16(((__int128_t{32526LL} << 64) | __int128_t{0x10af47c1c6ffffffULL}), 23),
+     {ok_int(1), ok_int(6LL), ok_int(6LL), ok_int(6LL), ok_int(5LL), unhandled(), unhandled(), ok_str("5.99999999999999999999999")}},
+    {"decimal 5.9999999999999999",
+     enc_decimal8(59999999999999999LL, 16),
+     {ok_int(1), ok_int(6LL), ok_int(6LL), ok_int(6LL), ok_int(5LL), unhandled(), unhandled(), ok_str("5.9999999999999999")}},
+    {"decimal 5.999999999999999",
+     enc_decimal8(5999999999999999LL, 15),
+     {ok_int(1), ok_int(5LL), ok_int(5LL), ok_int(5LL), ok_int(5LL), ok_f32(0x40c00000U), ok_f64(0x4017ffffffffffffULL), ok_str("5.999999999999999")}},
+    {"decimal 0.99999999999999999",
+     enc_decimal8(99999999999999999LL, 17),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.99999999999999999")}},
+    {"decimal -0.99999999999999999",
+     enc_decimal8(-99999999999999999LL, 17),
+     {ok_int(1), ok_int(-1LL), ok_int(-1LL), ok_int(-1LL), ok_int(0LL), unhandled(), unhandled(), ok_str("-0.99999999999999999")}},
+    {"decimal 0.9999999999999999",
+     enc_decimal8(9999999999999999LL, 16),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.9999999999999999")}},
+    {"decimal 9223372036854775807.5",
+     enc_decimal16(((__int128_t{4LL} << 64) | __int128_t{0xfffffffffffffffbULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), unhandled(), unhandled(), ok_str("9223372036854775807.5")}},
+    {"decimal 9223372036854775807.9999",
+     enc_decimal16(((__int128_t{4999LL} << 64) | __int128_t{0xffffffffffffffffULL}), 4),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9223372036854775807LL), unhandled(), unhandled(), ok_str("9223372036854775807.9999")}},
+    {"decimal 9223372036854775808.0",
+     enc_decimal16(((__int128_t{5LL} << 64) | __int128_t{0x0ULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("9223372036854775808")}},
+    {"decimal -9223372036854775808.9",
+     enc_decimal16(((__int128_t{-6LL} << 64) | __int128_t{0xfffffffffffffff7ULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(std::numeric_limits<int64_t>::min()), unhandled(), unhandled(), ok_str("-9223372036854775808.9")}},
+    {"decimal -9223372036854775809.0",
+     enc_decimal16(((__int128_t{-6LL} << 64) | __int128_t{0xfffffffffffffff6ULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("-9223372036854775809")}},
+    {"decimal 9007199254740993.0",
+     enc_decimal8(90071992547409930LL, 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740993LL), ok_f32(0x5a000000U), ok_f64(0x4340000000000000ULL), ok_str("9007199254740993")}},
+    {"decimal 9007199254740991.5",
+     enc_decimal8(90071992547409915LL, 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(9007199254740991LL), unhandled(), unhandled(), ok_str("9007199254740991.5")}},
+    {"decimal 4503599627370497.5",
+     enc_decimal8(45035996273704975LL, 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ok_int(4503599627370497LL), unhandled(), unhandled(), ok_str("4503599627370497.5")}},
+    {"decimal 1234567.1234567",
+     enc_decimal8(12345671234567LL, 7),
+     {ok_int(1), ovf(), ovf(), ok_int(1234567LL), ok_int(1234567LL), ok_f32(0x4996b439U), ok_f64(0x4132d6871f9adbb9ULL), ok_str("1234567.1234567")}},
+    {"decimal -1234567.1234567",
+     enc_decimal8(-12345671234567LL, 7),
+     {ok_int(1), ovf(), ovf(), ok_int(-1234567LL), ok_int(-1234567LL), ok_f32(0xc996b439U), ok_f64(0xc132d6871f9adbb9ULL), ok_str("-1234567.1234567")}},
+    {"decimal 123456789.123456789",
+     enc_decimal8(123456789123456789LL, 9),
+     {ok_int(1), ovf(), ovf(), ok_int(123456789LL), ok_int(123456789LL), unhandled(), unhandled(), ok_str("123456789.123456789")}},
+    {"decimal 0.1234567890123456789012",
+     enc_decimal16(((__int128_t{66LL} << 64) | __int128_t{0xed123b0bd8203a14ULL}), 22),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.1234567890123456789012")}},
+    {"decimal 0.12345678901234567890123",
+     enc_decimal16(((__int128_t{669LL} << 64) | __int128_t{0x42b64e76714244cbULL}), 23),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.12345678901234567890123")}},
+    {"decimal 16777217.0",
+     enc_decimal4(167772170, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(16777217LL), ok_int(16777217LL), ok_f32(0x4b800000U), ok_f64(0x4170000010000000ULL), ok_str("16777217")}},
+    {"decimal 16777216.5",
+     enc_decimal4(167772165, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(16777216LL), ok_int(16777216LL), ok_f32(0x4b800000U), ok_f64(0x4170000008000000ULL), ok_str("16777216.5")}},
+    {"decimal 8388609.5",
+     enc_decimal4(83886095, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(8388609LL), ok_int(8388609LL), ok_f32(0x4b000002U), ok_f64(0x4160000030000000ULL), ok_str("8388609.5")}},
+    {"decimal 4194305.25",
+     enc_decimal4(419430525, 2),
+     {ok_int(1), ovf(), ovf(), ok_int(4194305LL), ok_int(4194305LL), ok_f32(0x4a800002U), ok_f64(0x4150000050000000ULL), ok_str("4194305.25")}},
+    {"decimal 0.3333333333",
+     enc_decimal8(3333333333LL, 10),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3eaaaaabU), ok_f64(0x3fd55555554c2bb5ULL), ok_str("0.3333333333")}},
+    {"decimal 0.33333333333",
+     enc_decimal8(33333333333LL, 11),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x3eaaaaabU), ok_f64(0x3fd5555555546ac5ULL), ok_str("0.33333333333")}},
+    {"decimal 1234567890.1",
+     enc_decimal8(12345678901LL, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(1234567890LL), ok_int(1234567890LL), ok_f32(0x4e932c06U), ok_f64(0x41d26580b4866666ULL), ok_str("1234567890.1")}},
+    {"decimal 12345678.1",
+     enc_decimal4(123456781, 1),
+     {ok_int(1), ovf(), ovf(), ok_int(12345678LL), ok_int(12345678LL), ok_f32(0x4b3c614eU), ok_f64(0x41678c29c3333333ULL), ok_str("12345678.1")}},
+    {"decimal 99999999999999999999999999999999999999",
+     enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 0),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("99999999999999999999999999999999999999")}},
+    {"decimal -99999999999999999999999999999999999999",
+     enc_decimal16(((__int128_t{-5421010862427522171LL} << 64) | __int128_t{0xf675ddc000000001ULL}), 0),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("-99999999999999999999999999999999999999")}},
+    {"decimal 0.00000000000000000000000000000000000001",
+     enc_decimal16(__int128_t{1LL}, 38),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.00000000000000000000000000000000000001")}},
+    {"decimal -0.00000000000000000000000000000000000001",
+     enc_decimal16(__int128_t{-1LL}, 38),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), unhandled(), unhandled(), ok_str("-0.00000000000000000000000000000000000001")}},
+    {"decimal 9.9999999999999999999999999999999999999",
+     enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 37),
+     {ok_int(1), ok_int(10LL), ok_int(10LL), ok_int(10LL), ok_int(9LL), unhandled(), unhandled(), ok_str("9.9999999999999999999999999999999999999")}},
+    {"decimal 0.99999999999999999999999999999999999999",
+     enc_decimal16(((__int128_t{5421010862427522170LL} << 64) | __int128_t{0x98a223fffffffffULL}), 38),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(0LL), unhandled(), unhandled(), ok_str("0.99999999999999999999999999999999999999")}},
+    {"decimal 10000000000000000000000000000000000000",
+     enc_decimal16(((__int128_t{542101086242752217LL} << 64) | __int128_t{0xf436a000000000ULL}), 0),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("10000000000000000000000000000000000000")}},
+    {"decimal 12345678901234567890.123456",
+     enc_decimal16(((__int128_t{669260LL} << 64) | __int128_t{0x98227eaa6adcbac0ULL}), 6),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("12345678901234567890.123456")}},
+    {"decimal 99999999999999999999.0",
+     enc_decimal16(((__int128_t{54LL} << 64) | __int128_t{0x35c9adc5de9ffff6ULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("99999999999999999999")}},
+    {"decimal 18446744073709551616.0",
+     enc_decimal16(((__int128_t{10LL} << 64) | __int128_t{0x0ULL}), 1),
+     {ok_int(1), ovf(), ovf(), ovf(), ovf(), unhandled(), unhandled(), ok_str("18446744073709551616")}},
+    {"decimal 0.000000000000000000001",
+     enc_decimal16(__int128_t{1LL}, 21),
+     {ok_int(1), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x1c971da0U), ok_f64(0x3b92e3b40a0e9b4fULL), ok_str("0.000000000000000000001")}},
+    {"decimal 1.000000000000000000000000000000000000",
+     enc_decimal16(((__int128_t{54210108624275221LL} << 64) | __int128_t{0xb34b9f1000000000ULL}), 36),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f800000U), ok_f64(0x3ff0000000000000ULL), ok_str("1")}},
+    {"boolean true",
+     enc_bool(true),
+     {ok_int(1), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_int(1LL), ok_f32(0x3f800000U), ok_f64(0x3ff0000000000000ULL), ok_str("true")}},
+    {"boolean false",
+     enc_bool(false),
+     {ok_int(0), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_int(0LL), ok_f32(0x00000000U), ok_f64(0x0000000000000000ULL), ok_str("false")}},
+
+  };
+  // clang-format on
+  expect_try_cases(cases);
+}
+
+TEST_F(SparkTryCastTest, OtherStoredTypesAndMalformedValues)
+{
+  using pt         = variant_primitive_type;
+  auto const vnull = try_cell{static_cast<uint8_t>(op_status::VARIANT_NULL)};
+  auto const all   = [](try_cell cell) {
+    return std::array<try_cell, 8>{cell, cell, cell, cell, cell, cell, cell, cell};
+  };
+  auto const but_string = [](try_cell cell, try_cell text) {
+    return std::array<try_cell, 8>{cell, cell, cell, cell, cell, cell, cell, std::move(text)};
+  };
+  std::vector<uint8_t> uuid{make_variant_primitive(pt::UUID)};
+  for (int i = 0; i < 16; ++i) {
+    uuid.push_back(static_cast<uint8_t>(i * 0x11));
+  }
+  std::vector<uint8_t> const short_uuid(uuid.begin(), uuid.begin() + 9);
+  std::vector<uint8_t> const short_decimal{make_variant_primitive(pt::DECIMAL4), 2, 0x01, 0x02};
+  std::vector<uint8_t> const short_long{make_variant_primitive(pt::INT64), 1, 2, 3};
+  std::vector<uint8_t> const short_double{make_variant_primitive(pt::FLOAT64), 0, 0};
+  auto const nines37 = [] {
+    __int128_t v = 0;
+    for (int i = 0; i < 38; ++i) {
+      v = v * 10 + 9;
+    }
+    return v;
+  }();
+  std::vector<try_case> const cases{
+    // A UUID becomes its canonical text (java.util.UUID.toString) and nothing else
+    {"uuid", uuid, but_string(unhandled(), ok_str("00112233-4455-6677-8899-aabbccddeeff"))},
+    // The walk already finds a value longer than its slot malformed
+    {"truncated uuid", short_uuid, all(malformed_cell())},
+    // Decimals Spark rejects when it reads them (VariantUtil.checkDecimal) and truncated payloads
+    {"decimal4 of 10 digits", enc_decimal4(1'000'000'000, 0), all(malformed_cell())},
+    {"decimal4 of scale 10", enc_decimal4(1, 10), all(malformed_cell())},
+    {"decimal8 of 19 digits", enc_decimal8(-1'000'000'000'000'000'000LL, 0), all(malformed_cell())},
+    {"decimal8 of scale 19", enc_decimal8(1, 19), all(malformed_cell())},
+    {"decimal16 of 39 digits", enc_decimal16(nines37 + 1, 0), all(malformed_cell())},
+    {"decimal16 of scale 39", enc_decimal16(1, 39), all(malformed_cell())},
+    {"truncated decimal", short_decimal, all(malformed_cell())},
+    {"truncated long", short_long, all(malformed_cell())},
+    {"truncated double", short_double, all(malformed_cell())},
+    // Decimals at the edge of their width's digits are read
+    {"decimal4 of 9 digits",
+     enc_decimal4(-999'999'999, 9),
+     {ok_int(1),
+      ok_int(-0),
+      ok_int(0),
+      ok_int(0),
+      ok_int(0),
+      ok_f32(0xbf800000U),
+      ok_f64(std::bit_cast<uint64_t>(-0.999999999)),
+      ok_str("-0.999999999")}},
+    {"decimal16 of 38 digits, scale 38",
+     enc_decimal16(-nines37, 38),
+     {ok_int(1),
+      ok_int(-1),
+      ok_int(-1),
+      ok_int(-1),
+      ok_int(0),
+      unhandled(),
+      unhandled(),
+      ok_str("-0.99999999999999999999999999999999999999")}},
+    {"decimal -0.00",
+     enc_decimal4(0, 2),
+     {ok_int(0), ok_int(0), ok_int(0), ok_int(0), ok_int(0), ok_f32(0), ok_f64(0), ok_str("0")}},
+    {"decimal 1.0E+2 as 100 of scale 0",
+     enc_decimal16(100, 0),
+     {ok_int(1),
+      ok_int(100),
+      ok_int(100),
+      ok_int(100),
+      ok_int(100),
+      ok_f32(0x42c80000U),
+      ok_f64(std::bit_cast<uint64_t>(100.0)),
+      ok_str("100")}},
+    // Types that are not converted natively
+    {"date", enc_fixed(pt::DATE, 19000, 4), all(unhandled())},
+    {"timestamp", enc_fixed(pt::TIMESTAMP_MICROS, 1, 8), all(unhandled())},
+    {"timestamp_ntz", enc_fixed(pt::TIMESTAMP_NTZ_MICROS, 1, 8), all(unhandled())},
+    {"binary", enc_binary(3), all(unhandled())},
+    {"time", enc_fixed(pt::TIME_NTZ_MICROS, 1, 8), all(unhandled())},
+    {"object", enc_object({{5, enc_int8(1)}}), all(unhandled())},
+    {"array", enc_array({enc_int8(1)}), all(unhandled())},
+    {"short string", enc_short_string("12"), but_string(unhandled(), ok_str("12"))},
+    {"long string", enc_long_string("true"), but_string(unhandled(), ok_str("true"))},
+    {"unknown type id", enc_primitive(25), all(malformed_cell())},
+    {"variant null", enc_null(), all(vnull)},
+  };
+  expect_try_cases(cases);
+}
+
+namespace {
+
+// Host reference of Spark's TRY cast (VariantGet.cast, then Cast(..., EvalMode.TRY)), written
+// apart from the device code: a decimal is converted to DOUBLE and FLOAT from its text with
+// strtod and strtof (correctly rounded by glibc), and to INT, SMALLINT and TINYINT through that
+// DOUBLE, as Decimal.roundToInt does. The native range of decimal to DOUBLE and FLOAT is
+// checked separately.
+
+std::string u128_digits(unsigned __int128 v)
+{
+  std::string out;
+  do {
+    out.insert(out.begin(), static_cast<char>('0' + static_cast<int>(v % 10)));
+    v /= 10;
+  } while (v != 0);
+  return out;
+}
+
+unsigned __int128 u128_magnitude(__int128_t v)
+{
+  return v < 0 ? -static_cast<unsigned __int128>(v) : static_cast<unsigned __int128>(v);
+}
+
+// `unscaled * 10^-scale` in plain notation, every digit kept
+std::string decimal_plain_text(__int128_t unscaled, int scale)
+{
+  auto digits = u128_digits(u128_magnitude(unscaled));
+  if (static_cast<int>(digits.size()) <= scale) {
+    digits.insert(0, static_cast<std::size_t>(scale + 1) - digits.size(), '0');
+  }
+  if (scale > 0) { digits.insert(digits.size() - static_cast<std::size_t>(scale), 1, '.'); }
+  return (unscaled < 0 ? "-" : "") + digits;
+}
+
+// Spark's string of a VARIANT decimal: the plain text with its trailing fractional zeros dropped
+std::string spark_decimal_text(__int128_t unscaled, int scale)
+{
+  auto text = decimal_plain_text(unscaled, scale);
+  if (text.find('.') != std::string::npos) {
+    while (text.back() == '0') {
+      text.pop_back();
+    }
+    if (text.back() == '.') { text.pop_back(); }
+  }
+  return text == "-0" ? "0" : text;
+}
+
+struct ref_source {
+  enum class kind { OTHER, MALFORMED, BOOLEAN, LONG, DOUBLE, FLOAT, DECIMAL, UUID } type;
+  bool boolean{false};
+  int64_t long_value{0};
+  double double_value{0};
+  float float_value{0};
+  __int128_t unscaled{0};
+  int scale{0};
+  std::vector<uint8_t> uuid{};
+};
+
+int64_t read_signed_le(std::vector<uint8_t> const& v, std::size_t pos, int width)
+{
+  uint64_t bits = 0;
+  for (int i = 0; i < width; ++i) {
+    bits |= uint64_t{v[pos + i]} << (8 * i);
+  }
+  int const shift = 64 - 8 * width;
+  return static_cast<int64_t>(bits << shift) >> shift;
+}
+
+ref_source parse_ref_source(std::vector<uint8_t> const& v)
+{
+  using kind = ref_source::kind;
+  ref_source src{kind::OTHER};
+  if (v.empty() || (v[0] & 3) != 0) { return src; }
+  auto const fits = [&](std::size_t payload) { return v.size() >= 1 + payload; };
+  switch (v[0] >> 2) {
+    case 1:
+    case 2:
+      src.type    = kind::BOOLEAN;
+      src.boolean = (v[0] >> 2) == 1;
+      break;
+    case 3:
+    case 4:
+    case 5:
+    case 6: {
+      int const width = 1 << ((v[0] >> 2) - 3);
+      if (!fits(width)) { return {kind::MALFORMED}; }
+      src.type       = kind::LONG;
+      src.long_value = read_signed_le(v, 1, width);
+      break;
+    }
+    case 7:
+      if (!fits(8)) { return {kind::MALFORMED}; }
+      src.type         = kind::DOUBLE;
+      src.double_value = std::bit_cast<double>(static_cast<uint64_t>(read_signed_le(v, 1, 8)));
+      break;
+    case 14:
+      if (!fits(4)) { return {kind::MALFORMED}; }
+      src.type        = kind::FLOAT;
+      src.float_value = std::bit_cast<float>(static_cast<uint32_t>(read_signed_le(v, 1, 4)));
+      break;
+    case 8:
+    case 9:
+    case 10: {
+      int const width = 4 << ((v[0] >> 2) - 8);
+      if (!fits(1 + width)) { return {kind::MALFORMED}; }
+      int const max_precision = width == 4 ? 9 : (width == 8 ? 18 : 38);
+      __int128_t u            = 0;
+      if (width == 16) {
+        u = static_cast<__int128_t>(
+          (static_cast<unsigned __int128>(static_cast<uint64_t>(read_signed_le(v, 10, 8))) << 64) |
+          static_cast<uint64_t>(read_signed_le(v, 2, 8)));
+      } else {
+        u = read_signed_le(v, 2, width);
+      }
+      int const scale = v[1];
+      if (scale > max_precision ||
+          static_cast<int>(u128_digits(u128_magnitude(u)).size()) > max_precision) {
+        return {kind::MALFORMED};
+      }
+      src.type     = kind::DECIMAL;
+      src.unscaled = u;
+      src.scale    = scale;
+      break;
+    }
+    case 20:
+      src.type = kind::UUID;
+      src.uuid = v;
+      break;
+    default: break;
+  }
+  return src;
+}
+
+// The result for one row and target: a status, and when SUCCESS the value
+struct ref_result {
+  uint8_t status;
+  int64_t integer{0};
+  double f64{0};
+  float f32{0};
+  std::string text{};
+};
+
+constexpr auto REF_OK        = static_cast<uint8_t>(op_status::SUCCESS);
+constexpr auto REF_OVERFLOW  = static_cast<uint8_t>(op_status::OVERFLOW);
+constexpr auto REF_MISMATCH  = static_cast<uint8_t>(op_status::TYPE_MISMATCH);
+constexpr auto REF_MALFORMED = static_cast<uint8_t>(op_status::MALFORMED_VARIANT);
+
+std::optional<int64_t> ref_double_to_integral(double d, cudf::type_id target)
+{
+  if (target == cudf::type_id::INT64) {
+    double const two_63 = 9223372036854775808.0;
+    if (!(std::floor(d) <= two_63 && std::ceil(d) >= -two_63)) { return std::nullopt; }
+    return d >= two_63 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(d);
+  }
+  if (!(std::floor(d) <= 2147483647.0 && std::ceil(d) >= -2147483648.0)) { return std::nullopt; }
+  auto const i = static_cast<int64_t>(static_cast<int32_t>(d));
+  if (target == cudf::type_id::INT16 && (i < -32768 || i > 32767)) { return std::nullopt; }
+  if (target == cudf::type_id::INT8 && (i < -128 || i > 127)) { return std::nullopt; }
+  return i;
+}
+
+std::optional<int64_t> ref_long_to_integral(int64_t v, cudf::type_id target)
+{
+  int64_t lo = std::numeric_limits<int64_t>::min(), hi = std::numeric_limits<int64_t>::max();
+  if (target == cudf::type_id::INT32) {
+    lo = std::numeric_limits<int32_t>::min(), hi = std::numeric_limits<int32_t>::max();
+  }
+  if (target == cudf::type_id::INT16) { lo = -32768, hi = 32767; }
+  if (target == cudf::type_id::INT8) { lo = -128, hi = 127; }
+  if (v < lo || v > hi) { return std::nullopt; }
+  return v;
+}
+
+// Whether the native code converts this decimal to DOUBLE and FLOAT: after its trailing zeros are
+// dropped, an integer in the int64 range, or below 2^53 with a scale of at most 22
+bool native_decimal_range(__int128_t unscaled, int scale)
+{
+  while (scale > 0 && unscaled % 10 == 0) {
+    unscaled /= 10;
+    --scale;
+  }
+  if (unscaled == 0 || scale == 0) {
+    return unscaled >= std::numeric_limits<int64_t>::min() &&
+           unscaled <= std::numeric_limits<int64_t>::max();
+  }
+  auto const limit = __int128_t{1} << 53;
+  return scale <= 22 && unscaled < limit && unscaled > -limit;
+}
+
+bool is_int64_integer(__int128_t unscaled, int scale)
+{
+  while (scale > 0 && unscaled % 10 == 0) {
+    unscaled /= 10;
+    --scale;
+  }
+  return (unscaled == 0 || scale == 0) && unscaled >= std::numeric_limits<int64_t>::min() &&
+         unscaled <= std::numeric_limits<int64_t>::max();
+}
+
+ref_result with_integer(std::optional<int64_t> v)
+{
+  return v.has_value() ? ref_result{REF_OK, *v} : ref_result{REF_OVERFLOW};
+}
+
+ref_result reference_try_cast(std::vector<uint8_t> const& val, cudf::type_id target)
+{
+  using kind     = ref_source::kind;
+  auto const src = parse_ref_source(val);
+  if (src.type == kind::MALFORMED) { return {REF_MALFORMED}; }
+  if (src.type == kind::OTHER) { return {REF_MISMATCH}; }
+  if (src.type == kind::UUID && target != cudf::type_id::STRING) { return {REF_MISMATCH}; }
+  auto const decimal_text = [&] { return decimal_plain_text(src.unscaled, src.scale); };
+  switch (target) {
+    case cudf::type_id::BOOL8:
+      switch (src.type) {
+        case kind::LONG: return {REF_OK, src.long_value != 0};
+        case kind::DOUBLE: return {REF_OK, src.double_value != 0};
+        case kind::FLOAT: return {REF_OK, src.float_value != 0};
+        case kind::DECIMAL: return {REF_OK, src.unscaled != 0};
+        default: return {REF_MISMATCH};
+      }
+    case cudf::type_id::INT8:
+    case cudf::type_id::INT16:
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64:
+      switch (src.type) {
+        case kind::BOOLEAN: return {REF_OK, src.boolean ? 1 : 0};
+        case kind::LONG: return with_integer(ref_long_to_integral(src.long_value, target));
+        case kind::DOUBLE: return with_integer(ref_double_to_integral(src.double_value, target));
+        case kind::FLOAT:
+          return with_integer(ref_double_to_integral(static_cast<double>(src.float_value), target));
+        case kind::DECIMAL: {
+          if (target == cudf::type_id::INT64) {
+            __int128_t pow10 = 1;
+            for (int i = 0; i < src.scale; ++i) {
+              pow10 *= 10;
+            }
+            auto const truncated = src.unscaled / pow10;
+            if (truncated < std::numeric_limits<int64_t>::min() ||
+                truncated > std::numeric_limits<int64_t>::max()) {
+              return {REF_OVERFLOW};
+            }
+            return {REF_OK, static_cast<int64_t>(truncated)};
+          }
+          return with_integer(
+            ref_double_to_integral(std::strtod(decimal_text().c_str(), nullptr), target));
+        }
+        default: return {REF_MISMATCH};
+      }
+    case cudf::type_id::FLOAT64:
+      switch (src.type) {
+        case kind::BOOLEAN: return {REF_OK, 0, src.boolean ? 1.0 : 0.0};
+        case kind::LONG: return {REF_OK, 0, static_cast<double>(src.long_value)};
+        case kind::FLOAT: return {REF_OK, 0, static_cast<double>(src.float_value)};
+        case kind::DECIMAL:
+          if (!native_decimal_range(src.unscaled, src.scale)) { return {REF_MISMATCH}; }
+          return {REF_OK, 0, std::strtod(decimal_text().c_str(), nullptr)};
+        default: return {REF_MISMATCH};
+      }
+    case cudf::type_id::FLOAT32:
+      switch (src.type) {
+        case kind::BOOLEAN: return {REF_OK, 0, 0, src.boolean ? 1.0f : 0.0f};
+        case kind::LONG: return {REF_OK, 0, 0, static_cast<float>(src.long_value)};
+        case kind::DOUBLE: return {REF_OK, 0, 0, static_cast<float>(src.double_value)};
+        case kind::DECIMAL: {
+          if (!native_decimal_range(src.unscaled, src.scale)) { return {REF_MISMATCH}; }
+          auto const text = decimal_text();
+          auto const f    = std::strtof(text.c_str(), nullptr);
+          if (!is_int64_integer(src.unscaled, src.scale)) {
+            // The native code gives up where its DOUBLE is exactly halfway between two FLOATs and
+            // is not the decimal itself
+            auto const d = std::strtod(text.c_str(), nullptr);
+            auto const g = static_cast<float>(d);
+            if (static_cast<double>(g) != d) {
+              auto const other = std::nextafter(g, d > g ? INFINITY : -INFINITY);
+              if ((static_cast<double>(g) + static_cast<double>(other)) / 2 == d) {
+                // Exact when d * 10^scale is the unscaled value (both exact doubles once the
+                // trailing zeros are dropped)
+                auto u = src.unscaled;
+                int sc = src.scale;
+                while (sc > 0 && u % 10 == 0) {
+                  u /= 10;
+                  --sc;
+                }
+                if (std::fma(d, std::pow(10.0, sc), -static_cast<double>(u)) != 0) {
+                  return {REF_MISMATCH};
+                }
+              }
+            }
+          }
+          return {REF_OK, 0, 0, f};
+        }
+        default: return {REF_MISMATCH};
+      }
+    default:  // STRING
+      switch (src.type) {
+        case kind::BOOLEAN: return {REF_OK, 0, 0, 0, src.boolean ? "true" : "false"};
+        case kind::LONG: return {REF_OK, 0, 0, 0, std::to_string(src.long_value)};
+        case kind::DECIMAL: return {REF_OK, 0, 0, 0, spark_decimal_text(src.unscaled, src.scale)};
+        case kind::UUID: {
+          if (src.uuid.size() < 17) { return {REF_MALFORMED}; }
+          std::string text;
+          for (int i = 0; i < 16; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) { text += '-'; }
+            text += std::format("{:02x}", src.uuid[1 + i]);
+          }
+          return {REF_OK, 0, 0, 0, text};
+        }
+        default: return {REF_MISMATCH};
+      }
+  }
+}
+
+/**
+ * @brief Checks every path flagged for the TRY cast against the same call without the flags and
+ * the host reference: a row that the plain decode does not find to be of another type is
+ * unchanged, and every other row is what `reference_try_cast` gives for its raw value; with source
+ * types, the rows still TYPE_MISMATCH carry their stored type.
+ */
+void expect_try_cast_matches_reference(cudf::column_view const& variant,
+                                       std::vector<std::string> const& paths,
+                                       std::vector<cudf::data_type> const& types,
+                                       std::vector<bool> const& any_width,
+                                       std::vector<bool> const& try_cast)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::string_view> const path_views(paths.begin(), paths.end());
+  auto const raw = expns::get_variant_fields(variant, path_views, {}, stream);
+
+  expns::extract_variant_fields_options options;
+  options.any_width_integer = any_width;
+  options.return_statuses   = true;
+  auto const plain =
+    expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
+  options.spark_try_cast      = try_cast;
+  options.return_source_types = true;
+  auto const got = expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
+  options.return_statuses     = false;
+  options.return_source_types = false;
+  auto const bare =
+    expns::extract_typed_variant_fields(variant, path_views, types, options, stream);
+
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    auto const target = types[i].id();
+    SCOPED_TRACE("path " + std::to_string(i) + ": " + paths[i] + " as " +
+                 cudf::type_to_name(types[i]) + (try_cast[i] ? " (try)" : ""));
+    auto const index  = static_cast<cudf::size_type>(i);
+    auto const column = got.columns->get_column(index).view();
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(bare.columns->get_column(index), column);
+    EXPECT_EQ(bare.status_counts[i], got.status_counts[i]);
+    if (!try_cast[i]) {
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(plain.columns->get_column(index), column);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*plain.statuses[i], *got.statuses[i]);
+      continue;
+    }
+    auto const raw_list    = cudf::lists_column_view{raw->get_column(index).view()};
+    auto const raw_offsets = cudf::test::to_host<cudf::size_type>(raw_list.offsets()).first;
+    auto const raw_bytes   = cudf::test::to_host<uint8_t>(raw_list.child()).first;
+    auto const statuses    = cudf::test::to_host<uint8_t>(*got.statuses[i]).first;
+    auto const plain_st    = cudf::test::to_host<uint8_t>(*plain.statuses[i]).first;
+    auto const sources     = cudf::test::to_host<uint8_t>(*got.source_types[i]).first;
+    auto const logical     = cudf::test::to_host<uint8_t>(
+                           *expns::get_variant_type_id(raw->get_column(index).view(), stream))
+                           .first;
+    auto const mask =
+      column.nullable() ? cudf::test::bitmask_to_host(column) : std::vector<cudf::bitmask_type>{};
+
+    // The plain column, with the converted rows' values in place
+    std::vector<int64_t> integers;
+    std::vector<double> f64;
+    std::vector<float> f32;
+    std::vector<std::string> texts;
+    auto const plain_column  = plain.columns->get_column(index).view();
+    auto const load_integers = [&](auto tag) {
+      using T      = decltype(tag);
+      auto const h = cudf::test::to_host<T>(column).first;
+      integers.assign(h.begin(), h.end());
+    };
+    switch (target) {
+      case cudf::type_id::BOOL8: load_integers(bool{}); break;
+      case cudf::type_id::INT8: load_integers(int8_t{}); break;
+      case cudf::type_id::INT16: load_integers(int16_t{}); break;
+      case cudf::type_id::INT32: load_integers(int32_t{}); break;
+      case cudf::type_id::INT64: load_integers(int64_t{}); break;
+      case cudf::type_id::FLOAT32: {
+        auto const h = cudf::test::to_host<float>(column).first;
+        f32.assign(h.begin(), h.end());
+        break;
+      }
+      case cudf::type_id::FLOAT64: {
+        auto const h = cudf::test::to_host<double>(column).first;
+        f64.assign(h.begin(), h.end());
+        break;
+      }
+      default: {
+        auto const h = cudf::test::to_host<std::string>(column).first;
+        texts.assign(h.begin(), h.end());
+        auto const p  = cudf::test::to_host<std::string>(plain_column).first;
+        auto const pm = plain_column.nullable() ? cudf::test::bitmask_to_host(plain_column)
+                                                : std::vector<cudf::bitmask_type>{};
+        // Rows the plain decode gave keep their strings
+        for (std::size_t row = 0; row < p.size(); ++row) {
+          if (pm.empty() || cudf::bit_is_set(pm.data(), row)) { EXPECT_EQ(texts[row], p[row]); }
+        }
+      }
+    }
+    std::vector<cudf::size_type> mismatch_counts(expns::num_variant_logical_types, 0);
+    for (std::size_t row = 0; row < statuses.size(); ++row) {
+      bool const is_valid = mask.empty() || cudf::bit_is_set(mask.data(), row);
+      EXPECT_EQ(is_valid, statuses[row] == REF_OK) << "row " << row;
+      if (plain_st[row] != REF_MISMATCH) {
+        EXPECT_EQ(int{statuses[row]}, int{plain_st[row]}) << "row " << row;
+      } else {
+        std::vector<uint8_t> const val(raw_bytes.begin() + raw_offsets[row],
+                                       raw_bytes.begin() + raw_offsets[row + 1]);
+        auto const expected = reference_try_cast(val, target);
+        EXPECT_EQ(int{statuses[row]}, int{expected.status}) << "row " << row;
+        if (statuses[row] == REF_OK && expected.status == REF_OK) {
+          switch (target) {
+            case cudf::type_id::FLOAT32:
+              if (std::isnan(expected.f32)) {
+                EXPECT_TRUE(std::isnan(f32[row])) << "row " << row;
+              } else {
+                EXPECT_EQ(std::bit_cast<uint32_t>(f32[row]), std::bit_cast<uint32_t>(expected.f32))
+                  << "row " << row << ": " << f32[row] << " vs " << expected.f32;
+              }
+              break;
+            case cudf::type_id::FLOAT64:
+              EXPECT_EQ(std::bit_cast<uint64_t>(f64[row]), std::bit_cast<uint64_t>(expected.f64))
+                << "row " << row << ": " << f64[row] << " vs " << expected.f64;
+              break;
+            case cudf::type_id::STRING:
+              EXPECT_EQ(texts[row], expected.text) << "row " << row;
+              break;
+            default: EXPECT_EQ(integers[row], expected.integer) << "row " << row;
+          }
+        }
+      }
+      if (statuses[row] == REF_MISMATCH) {
+        EXPECT_EQ(int{sources[row]}, int{logical[row]}) << "row " << row;
+        ++mismatch_counts[logical[row]];
+      } else {
+        EXPECT_EQ(int{sources[row]}, int{expns::variant_no_source_type}) << "row " << row;
+      }
+    }
+    EXPECT_EQ(std::vector<cudf::size_type>(got.source_type_counts[i].begin(),
+                                           got.source_type_counts[i].end()),
+              mismatch_counts);
+  }
+}
+
+// Random scalars of every type the TRY cast converts, weighted to the edges: integers near each
+// width's range, doubles and floats near the integer ranges and halfway points plus random bits,
+// decimals of every width, precision and scale (some past what their width allows), with values
+// just below an integer, and strings, UUIDs and other types mixed in
+std::vector<std::vector<uint8_t>> random_try_cast_values(std::size_t count, uint64_t seed)
+{
+  std::mt19937_64 gen{seed};
+  auto const pick = [&](auto const& list) { return list[gen() % list.size()]; };
+  std::vector<int64_t> const edges{0,
+                                   1,
+                                   -1,
+                                   127,
+                                   128,
+                                   -128,
+                                   -129,
+                                   32767,
+                                   32768,
+                                   -32768,
+                                   -32769,
+                                   std::numeric_limits<int32_t>::max(),
+                                   int64_t{std::numeric_limits<int32_t>::max()} + 1,
+                                   std::numeric_limits<int32_t>::min(),
+                                   int64_t{std::numeric_limits<int32_t>::min()} - 1,
+                                   (int64_t{1} << 53) + 1,
+                                   (int64_t{1} << 24) + 1,
+                                   std::numeric_limits<int64_t>::max(),
+                                   std::numeric_limits<int64_t>::min()};
+  auto const pow10 = [](int e) {
+    __int128_t v = 1;
+    for (int i = 0; i < e; ++i) {
+      v *= 10;
+    }
+    return v;
+  };
+  std::vector<std::vector<uint8_t>> out;
+  for (std::size_t i = 0; i < count; ++i) {
+    switch (gen() % 12) {
+      case 0: {
+        auto const v = pick(edges) + static_cast<int64_t>(gen() % 5) - 2;
+        if (v >= -128 && v <= 127) {
+          out.push_back(enc_int8(static_cast<int8_t>(v)));
+        } else if (v >= -32768 && v <= 32767) {
+          out.push_back(enc_int16(static_cast<int16_t>(v)));
+        } else if (v >= std::numeric_limits<int32_t>::min() &&
+                   v <= std::numeric_limits<int32_t>::max()) {
+          out.push_back(enc_int32(static_cast<int32_t>(v)));
+        } else {
+          out.push_back(enc_int64(v));
+        }
+        break;
+      }
+      case 1: out.push_back(enc_int64(static_cast<int64_t>(gen()) >> (gen() % 64))); break;
+      case 2: {
+        // Near an integer edge, or a halfway point
+        double const base = static_cast<double>(pick(edges));
+        double const off  = (static_cast<double>(gen() % 2001) - 1000.0) / 400.0;
+        out.push_back(enc_float64(base + off));
+        break;
+      }
+      case 3: {
+        auto bits = gen();
+        if (gen() % 4 == 0) { bits = 0x7ff0000000000000ULL | (gen() % 3 == 0 ? (gen() >> 12) : 0); }
+        out.push_back(enc_float64(std::bit_cast<double>(bits)));
+        break;
+      }
+      case 4: {
+        auto const f = gen() % 2 == 0 ? std::bit_cast<float>(static_cast<uint32_t>(gen()))
+                                      : static_cast<float>(pick(edges)) *
+                                          (1.0f + (static_cast<float>(gen() % 9) - 4.0f) / 8.0f);
+        out.push_back(enc_float32(f));
+        break;
+      }
+      case 5:
+      case 6:
+      case 7: {
+        // A decimal of random width, digit count and scale
+        // A 4 or 8 byte decimal may have one digit too many, which Spark rejects
+        int const width_pick = static_cast<int>(gen() % 3);
+        int const max_p      = width_pick == 0 ? 9 : (width_pick == 1 ? 18 : 38);
+        int const extra      = width_pick < 2 && gen() % 16 == 0 ? 1 : 0;
+        int const digits     = 1 + static_cast<int>(gen() % static_cast<uint64_t>(max_p + extra));
+        int const scale =
+          static_cast<int>(gen() % static_cast<uint64_t>(max_p + 1 + (gen() % 32 == 0 ? 1 : 0)));
+        __int128_t u = 0;
+        for (int d = 0; d < digits; ++d) {
+          u = u * 10 + static_cast<int>(gen() % 10);
+        }
+        if (gen() % 2 == 0) { u = -u; }
+        if (width_pick == 0) {
+          out.push_back(enc_decimal4(static_cast<int32_t>(u), static_cast<uint8_t>(scale)));
+        } else if (width_pick == 1) {
+          out.push_back(enc_decimal8(static_cast<int64_t>(u), static_cast<uint8_t>(scale)));
+        } else {
+          out.push_back(enc_decimal16(u, static_cast<uint8_t>(scale)));
+        }
+        break;
+      }
+      case 8: {
+        // Just below or above an integer by a few units of the last digit: n.999..9k, n.00..0k
+        auto const whole   = static_cast<__int128_t>(pick(edges) % (int64_t{1} << 40));
+        auto const digits  = static_cast<int>(u128_digits(u128_magnitude(whole)).size());
+        int const scale    = 1 + static_cast<int>(gen() % static_cast<uint64_t>(38 - digits));
+        auto const delta   = static_cast<__int128_t>(gen() % 5);
+        auto const fracts  = gen() % 2 == 0 ? pow10(scale) - 1 - delta : delta + 1;
+        __int128_t const u = whole * pow10(scale) + (whole < 0 ? -fracts : fracts);
+        out.push_back(enc_decimal16(u, static_cast<uint8_t>(scale)));
+        break;
+      }
+      case 9: out.push_back(enc_bool(gen() % 2 == 0)); break;
+      case 10: {
+        std::vector<uint8_t> uuid{make_variant_primitive(variant_primitive_type::UUID)};
+        for (int b = 0; b < 16; ++b) {
+          uuid.push_back(static_cast<uint8_t>(gen()));
+        }
+        if (gen() % 8 == 0) { uuid.resize(1 + gen() % 16); }
+        out.push_back(uuid);
+        break;
+      }
+      default: {
+        auto const leaves = fused_leaf_values();
+        out.push_back(leaves[gen() % leaves.size()]);
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(SparkTryCastTest, RandomValuesMatchReference)
+{
+  auto const values = random_try_cast_values(20'000, 20261128);
+  auto const meta   = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  std::vector<bool> valid;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    // a: the value; o: {x: the value}; s: a string, so that a string path mixes copied and
+    // formatted strings
+    val_rows.push_back(enc_object({{0, values[i]},
+                                   {3, enc_object({{5, values[i]}})},
+                                   {4,
+                                    i % 3 == 0 ? enc_short_string("s" + std::to_string(i))
+                                               : values[(i * 7) % values.size()]}}));
+    valid.push_back(i % 97 != 0);
+  }
+  auto const col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows, valid);
+
+  std::vector<std::string> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> any_width;
+  std::vector<bool> try_cast;
+  for (auto const id : try_cast_targets) {
+    for (auto const& path : {"a", "$.o.x", "s"}) {
+      paths.push_back(path);
+      types.emplace_back(id);
+      any_width.push_back(false);
+      try_cast.push_back(true);
+    }
+  }
+  // The same paths without the flag, and integer paths that also decode every width
+  for (auto const id : try_cast_targets) {
+    paths.push_back("s");
+    types.emplace_back(id);
+    any_width.push_back(false);
+    try_cast.push_back(false);
+  }
+  for (auto const id : {cudf::type_id::INT8, cudf::type_id::INT32, cudf::type_id::INT64}) {
+    paths.push_back("a");
+    types.emplace_back(id);
+    any_width.push_back(true);
+    try_cast.push_back(true);
+  }
+  expect_try_cast_matches_reference(col, paths, types, any_width, try_cast);
+  auto const sliced = cudf::slice(col, {1'111, 17'777}).front();
+  expect_try_cast_matches_reference(sliced, paths, types, any_width, try_cast);
+}
+
+TEST_F(SparkTryCastTest, MixedPathsMatchReference)
+{
+  // The fused tests' input, every path as every TRY cast target, flagged or not
+  auto const col = make_fused_input(4'001);
+  std::vector<std::string> paths;
+  std::vector<cudf::data_type> types;
+  std::vector<bool> try_cast;
+  for (auto const id : try_cast_targets) {
+    for (auto const& path : fused_paths) {
+      for (bool const flag : {true, false}) {
+        paths.push_back(path);
+        types.emplace_back(id);
+        try_cast.push_back(flag);
+      }
+    }
+  }
+  expect_try_cast_matches_reference(col, paths, types, {}, try_cast);
+  // Without any string path, and with only formatted strings
+  expect_try_cast_matches_reference(
+    col,
+    {"a", "b"},
+    {cudf::data_type{cudf::type_id::FLOAT64}, cudf::data_type{cudf::type_id::INT16}},
+    {},
+    {true, true});
+}
+
+TEST_F(SparkTryCastTest, OnlyFormattedStrings)
+{
+  auto const meta = build_metadata(fused_keys, /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (int i = 0; i < 5'000; ++i) {
+    val_rows.push_back(enc_object({{0, enc_int64(int64_t{i} * 1'000'003 - 2'500'000'000LL)},
+                                   {2, enc_decimal8(int64_t{i} * 7 - 100, i % 19)}}));
+  }
+  auto const col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows);
+  expect_try_cast_matches_reference(
+    col,
+    {"a", "b"},
+    std::vector<cudf::data_type>(2, cudf::data_type{cudf::type_id::STRING}),
+    {},
+    {true, true});
+}
+
+TEST_F(SparkTryCastTest, RejectsInvalidFlags)
+{
+  auto const stream = cudf::test::get_default_stream();
+  auto const col    = make_xyz_three_row_variant();
+  std::vector<std::string_view> const paths{"x", "y"};
+  auto const extract = [&](std::vector<cudf::data_type> const& types, std::vector<bool> flags) {
+    expns::extract_variant_fields_options options;
+    options.spark_try_cast = std::move(flags);
+    return expns::extract_typed_variant_fields(col, paths, types, options, stream);
+  };
+  auto const int64  = cudf::data_type{cudf::type_id::INT64};
+  auto const string = cudf::data_type{cudf::type_id::STRING};
+  EXPECT_THROW(static_cast<void>(extract({int64, string}, {true})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(
+                 extract({int64, cudf::data_type{cudf::type_id::DECIMAL64, -2}}, {false, true})),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(extract(
+                 {cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, string}, {true, false})),
+               std::invalid_argument);
+  EXPECT_NO_THROW(static_cast<void>(
+    extract({int64, cudf::data_type{cudf::type_id::DECIMAL64, -2}}, {true, false})));
+  EXPECT_NO_THROW(static_cast<void>(extract({int64, string}, {true, true})));
+}
